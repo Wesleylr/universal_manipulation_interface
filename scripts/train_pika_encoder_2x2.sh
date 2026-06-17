@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT_DIR="/home/ubuntu/Documents/CodeField/zehao/lirui/universal_manipulation_interface"
 PYTHON_BIN="${PYTHON_BIN:-/home/ubuntu/miniconda3/envs/pika/bin/python}"
 
-EPOCHS="${EPOCHS:-120}"
+EPOCHS="${EPOCHS:-300}"
 BATCH_SIZE="${BATCH_SIZE:-16}"
 VAL_BATCH_SIZE="${VAL_BATCH_SIZE:-$BATCH_SIZE}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
-TOPK="${TOPK:-20}"
+TOPK="${TOPK:-5}"
 GROUP="${GROUP:-pika_encoder_2x2_$(date +%Y%m%d_%H%M%S)}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -103,4 +103,3 @@ for dataset_entry in "${datasets[@]}"; do
         run_train "$dataset_name" "$dataset_path" "$encoder"
     done
 done
-
