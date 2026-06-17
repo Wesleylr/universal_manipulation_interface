@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Real-machine evaluator for the Pika pick-place diffusion policy."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import cv2
+import dill
+import hydra
+import numpy as np
+import scipy.spatial.transform as st
+import torch
+from omegaconf import OmegaConf
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DIFFUSION_POLICY_ROOT = REPO_ROOT / "diffusion_policy"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(DIFFUSION_POLICY_ROOT) not in sys.path:
+    sys.path.insert(0, str(DIFFUSION_POLICY_ROOT))
+
+from diffusion_policy.workspace.base_workspace import BaseWorkspace  # noqa: E402
+from umi.real_world.pika_real_env import (  # noqa: E402
+    DEFAULT_ARM_IP,
+    DEFAULT_ARM_PORT,
+    DEFAULT_CAMERA_FPS,
+    DEFAULT_CAMERA_HEIGHT,
+    DEFAULT_CAMERA_WIDTH,
+    DEFAULT_FISHEYE_CAMERA_INDEX,
+    DEFAULT_GRIPPER_PORT,
+    DEFAULT_PIKA_SDK_ROOT,
+    DEFAULT_REALSENSE_SERIAL_NUMBER,
+    PikaRobot,
+)
+
+
+OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+DEFAULT_START_TCP_POSE = [0.269801, 0.073681, 0.350999, -2.747, 0.58, -2.567]
+
+# Pika/DP pose axes expressed in the RealMan TCP frame:
+#   x_pika = [0, 0, 1]
+#   y_pika = [-1/2, sqrt(3)/2, 0]
+#   z_pika = [-sqrt(3)/2, -1/2, 0]
+SQRT3 = np.sqrt(3.0)
+RM_TO_PIKA_ROT = np.array(
+    [
+        [0.0, 0.0, 1.0],
+        [-0.5, SQRT3 / 2.0, 0.0],
+        [-SQRT3 / 2.0, -0.5, 0.0],
+    ],
+    dtype=np.float32,
+)
+PIKA_TO_RM_ROT = RM_TO_PIKA_ROT.T
+DEFAULT_PIKA_ORIGIN_IN_RM = [0.0, 0.0, 0.20]
+
+
+def load_policy(ckpt_path: Path, device: torch.device, output_dir: Path):
+    payload = torch.load(open(ckpt_path, "rb"), pickle_module=dill, map_location="cpu")
+    cfg = payload["cfg"]
+    workspace_cls = hydra.utils.get_class(cfg._target_)
+    workspace: BaseWorkspace = workspace_cls(cfg, output_dir=str(output_dir))
+    workspace.load_payload(payload, exclude_keys=None, include_keys=None)
+
+    policy = workspace.ema_model if cfg.training.use_ema else workspace.model
+    policy.to(device)
+    policy.eval()
+    return policy, cfg
+
+
+def image_to_tensor(image_bgr: np.ndarray, shape) -> torch.Tensor:
+    channels, height, width = [int(x) for x in shape]
+    if channels != 3:
+        raise ValueError(f"Only 3-channel RGB images are supported, got shape meta {shape}")
+    image = cv2.resize(image_bgr, (width, height), interpolation=cv2.INTER_AREA)
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    image = np.moveaxis(image, -1, 0).astype(np.float32) / 255.0
+    return torch.from_numpy(image)
+
+
+def build_frame_transform(rotation: np.ndarray, translation: np.ndarray | None = None) -> np.ndarray:
+    tf = np.eye(4, dtype=np.float32)
+    tf[:3, :3] = np.asarray(rotation, dtype=np.float32)
+    if translation is not None:
+        tf[:3, 3] = np.asarray(translation, dtype=np.float32)
+    return tf
+
+
+def transform_pose_mat(pose_mat: np.ndarray, frame_transform: np.ndarray) -> np.ndarray:
+    frame_transform = np.asarray(frame_transform, dtype=np.float32)
+    return frame_transform @ pose_mat @ np.linalg.inv(frame_transform)
+
+
+def build_rm_to_pika_transform(pika_origin_in_rm: np.ndarray) -> np.ndarray:
+    rm_to_pika = np.eye(4, dtype=np.float32)
+    rm_to_pika[:3, :3] = RM_TO_PIKA_ROT
+    rm_to_pika[:3, 3] = -(RM_TO_PIKA_ROT @ np.asarray(pika_origin_in_rm, dtype=np.float32))
+    return rm_to_pika
+
+
+def build_pika_to_rm_transform(pika_origin_in_rm: np.ndarray) -> np.ndarray:
+    return build_frame_transform(PIKA_TO_RM_ROT, np.asarray(pika_origin_in_rm, dtype=np.float32))
+
+
+def mat_to_rot6d(mat: np.ndarray) -> np.ndarray:
+    batch_shape = mat.shape[:-2]
+    return mat[..., :2, :3].copy().reshape(batch_shape + (6,)).astype(np.float32)
+
+
+def mat_to_pose10d(mat: np.ndarray) -> np.ndarray:
+    return np.concatenate([mat[..., :3, 3], mat_to_rot6d(mat[..., :3, :3])], axis=-1).astype(np.float32)
+
+
+def normalize_vectors(vectors: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    norm = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    return vectors / np.maximum(norm, eps)
+
+
+def rot6d_to_mat(rot6d: np.ndarray) -> np.ndarray:
+    rot6d = np.asarray(rot6d, dtype=np.float32)
+    a1 = rot6d[..., :3]
+    a2 = rot6d[..., 3:6]
+    b1 = normalize_vectors(a1)
+    b2 = a2 - np.sum(b1 * a2, axis=-1, keepdims=True) * b1
+    b2 = normalize_vectors(b2)
+    b3 = np.cross(b1, b2, axis=-1)
+    return np.stack((b1, b2, b3), axis=-2).astype(np.float32)
+
+
+def pose10d_to_mat(pose10d: np.ndarray) -> np.ndarray:
+    pose10d = np.asarray(pose10d, dtype=np.float32)
+    mat = np.zeros(pose10d.shape[:-1] + (4, 4), dtype=np.float32)
+    mat[..., :3, :3] = rot6d_to_mat(pose10d[..., 3:9])
+    mat[..., :3, 3] = pose10d[..., :3]
+    mat[..., 3, 3] = 1.0
+    return mat
+
+
+def relative_mat_to_delta_pose(mat: np.ndarray) -> np.ndarray:
+    mat = np.asarray(mat, dtype=np.float32)
+    pose = np.zeros(6, dtype=np.float32)
+    pose[:3] = mat[:3, 3]
+    pose[3:6] = st.Rotation.from_matrix(mat[:3, :3]).as_rotvec()
+    return pose
+
+
+def model_action_to_pose7d(action: np.ndarray) -> np.ndarray:
+    """Convert raw policy [xyz, rot6d, gripper] to [xyz, rotvec, gripper]."""
+    action = np.asarray(action, dtype=np.float32)
+    pose7d = np.zeros(7, dtype=np.float32)
+    pose7d[:6] = relative_mat_to_delta_pose(pose10d_to_mat(action[:9]))
+    pose7d[6] = action[9]
+    return pose7d
+
+
+def format_float_list(values: np.ndarray, precision: int = 5) -> str:
+    return "[" + ", ".join(f"{float(value):.{precision}f}" for value in values) + "]"
+
+
+def delta_pose_to_relative_mat(delta_pose: np.ndarray) -> np.ndarray:
+    delta_pose = np.asarray(delta_pose, dtype=np.float32)
+    mat = np.eye(4, dtype=np.float32)
+    mat[:3, :3] = st.Rotation.from_rotvec(delta_pose[3:6]).as_matrix()
+    mat[:3, 3] = delta_pose[:3]
+    return mat
+
+
+def capture_raw_observation(robot: PikaRobot, shape_meta: dict, fisheye_timeout: float):
+    camera_obs = robot.get_all_camera_observations(fisheye_timeout=fisheye_timeout)
+    arm_pose = np.asarray(robot.get_current_arm_pose(), dtype=np.float32)
+    arm_pose_mat = robot.arm_pose_to_matrix(arm_pose)
+    gripper_distance = np.asarray([robot.get_gripper_distance()], dtype=np.float32)
+
+    obs = {}
+    for key, meta in shape_meta["obs"].items():
+        obs_type = meta.get("type", "low_dim")
+        if obs_type == "rgb":
+            if key in {"fisheye_camera", "camera0_rgb"}:
+                image = camera_obs["images"]["fisheye"]
+            elif key in {"front_camera", "camera1_rgb"}:
+                image = camera_obs["images"]["realsense_color"]
+            else:
+                raise ValueError(f"Unsupported rgb obs key: {key}")
+            obs[key] = image_to_tensor(image, meta["shape"])
+        elif obs_type != "low_dim":
+            raise ValueError(f"Unsupported obs type for {key}: {obs_type}")
+    obs["_rm_tcp_pose"] = torch.from_numpy(arm_pose)
+    obs["_rm_tcp_pose_mat"] = torch.from_numpy(arm_pose_mat.astype(np.float32))
+    obs["_gripper_distance"] = torch.from_numpy(gripper_distance)
+    return obs
+
+
+def build_policy_obs_batch(
+    history: dict[str, deque],
+    shape_meta: dict,
+    device: torch.device,
+    rm_to_pika_transform: np.ndarray,
+    start_rm_tcp_pose_mat: np.ndarray | None = None,
+):
+    rm_tcp_pose_mats = torch.stack(list(history["_rm_tcp_pose_mat"]), dim=0).numpy().astype(np.float32)
+    gripper_distances = torch.stack(list(history["_gripper_distance"]), dim=0).numpy().astype(np.float32).reshape(-1, 1)
+    rm_rel_pose_mat = np.linalg.inv(rm_tcp_pose_mats[-1]) @ rm_tcp_pose_mats
+    pika_rel_pose_mat = transform_pose_mat(rm_rel_pose_mat, rm_to_pika_transform)
+    pose10d = mat_to_pose10d(pika_rel_pose_mat)
+    wrt_start_pose10d = None
+    if start_rm_tcp_pose_mat is not None:
+        rm_wrt_start_pose_mat = np.linalg.inv(np.asarray(start_rm_tcp_pose_mat, dtype=np.float32)) @ rm_tcp_pose_mats
+        pika_wrt_start_pose_mat = transform_pose_mat(rm_wrt_start_pose_mat, rm_to_pika_transform)
+        wrt_start_pose10d = mat_to_pose10d(pika_wrt_start_pose_mat)
+
+    obs_batch = {}
+    for key, meta in shape_meta["obs"].items():
+        obs_type = meta.get("type", "low_dim")
+        if obs_type == "rgb":
+            obs_batch[key] = torch.stack(list(history[key]), dim=0).unsqueeze(0).to(device)
+        elif obs_type == "low_dim":
+            if key in {"robot_eef_pos", "robot0_eef_pos"}:
+                value = pose10d[:, :3]
+            elif key in {"robot_eef_rot_axis_angle", "robot0_eef_rot_axis_angle"}:
+                value = pose10d[:, 3:9]
+            elif key in {"robot_eef_rot_axis_angle_wrt_start", "robot0_eef_rot_axis_angle_wrt_start"}:
+                if wrt_start_pose10d is None:
+                    raise ValueError(f"{key} requires start_rm_tcp_pose_mat")
+                value = wrt_start_pose10d[:, 3:9]
+            elif key in {"gripper_width", "gripper_distance", "robot0_gripper_width"}:
+                value = gripper_distances
+            else:
+                raise ValueError(f"Unsupported low_dim obs key: {key}")
+            obs_batch[key] = torch.from_numpy(value.astype(np.float32)).unsqueeze(0).to(device)
+        else:
+            raise ValueError(f"Unsupported obs type for {key}: {obs_type}")
+    return obs_batch
+
+
+def clip_pika_relative_action_mat(
+    rel_action_mat: np.ndarray,
+    max_translation: float,
+    max_rotation: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pika_delta_pose = relative_mat_to_delta_pose(rel_action_mat)
+    clipped_delta_pose = pika_delta_pose.copy()
+    clipped_delta_pose[:3] = np.clip(clipped_delta_pose[:3], -max_translation, max_translation)
+    clipped_delta_pose[3:6] = np.clip(clipped_delta_pose[3:6], -max_rotation, max_rotation)
+    clipped_rel_action_mat = delta_pose_to_relative_mat(clipped_delta_pose)
+    return clipped_rel_action_mat, pika_delta_pose, clipped_delta_pose
+
+
+def relative_action_to_target_pose(
+    action: np.ndarray,
+    base_rm_pose: np.ndarray,
+    robot: PikaRobot,
+    max_translation: float,
+    max_rotation: float,
+    pika_to_rm_transform: np.ndarray,
+) -> tuple[np.ndarray, float, dict]:
+    action = np.asarray(action, dtype=np.float32)
+    if action.shape[-1] != 10:
+        raise ValueError(f"Expected UMI-style 10D action, got shape {action.shape}")
+    pika_rel_action_mat = pose10d_to_mat(action[:9])
+    clipped_pika_rel_action_mat, pika_delta_pose, clipped_pika_delta_pose = clip_pika_relative_action_mat(
+        pika_rel_action_mat,
+        max_translation=max_translation,
+        max_rotation=max_rotation,
+    )
+    rm_rel_action_mat = transform_pose_mat(clipped_pika_rel_action_mat, pika_to_rm_transform)
+    rm_delta_pose = robot.arm_matrix_to_pose(rm_rel_action_mat)
+    target_pose = robot.apply_arm_delta_pose(base_rm_pose, rm_delta_pose)
+    debug = {
+        "pika_delta_pose": pika_delta_pose.astype(np.float32),
+        "clipped_pika_delta_pose": clipped_pika_delta_pose.astype(np.float32),
+        "rm_delta_pose": rm_delta_pose.astype(np.float32),
+    }
+    return target_pose.astype(np.float32), float(action[9]), debug
+
+
+def append_obs(history: dict[str, deque], obs: dict, n_obs_steps: int):
+    for key, value in obs.items():
+        if key not in history:
+            history[key] = deque(maxlen=n_obs_steps)
+        history[key].append(value)
+        while len(history[key]) < n_obs_steps:
+            history[key].append(value.clone())
+
+
+def execute_target_pose(
+    robot: PikaRobot,
+    target_pose: np.ndarray,
+    gripper_distance_m: float,
+    arm_speed: int,
+    arm_blocking: bool,
+    arm_command_mode: str,
+):
+    target_pose_list = target_pose.astype(float).tolist()
+    if arm_command_mode == "movel":
+        robot.move_arm_to_pose(target_pose_list, speed=arm_speed, block=arm_blocking)
+    elif arm_command_mode == "follow":
+        result = robot.follow_arm_to_pose(target_pose_list)
+        if result != 0:
+            raise RuntimeError(f"rm_movep_follow failed with return code {result}")
+    else:
+        raise ValueError(f"Unsupported arm command mode: {arm_command_mode}")
+    robot.set_gripper_distance(float(gripper_distance_m))
+
+
+def tcp_pose_error(robot: PikaRobot, current_pose: np.ndarray, target_pose: np.ndarray) -> tuple[float, float]:
+    current_pose = np.asarray(current_pose, dtype=np.float32)
+    target_pose = np.asarray(target_pose, dtype=np.float32)
+    pos_error = float(np.linalg.norm(current_pose[:3] - target_pose[:3]))
+
+    current_mat = robot.arm_pose_to_matrix(current_pose)
+    target_mat = robot.arm_pose_to_matrix(target_pose)
+    rot_delta = target_mat[:3, :3].T @ current_mat[:3, :3]
+    rot_error = float(st.Rotation.from_matrix(rot_delta).magnitude())
+    return pos_error, rot_error
+
+
+def wait_until_tcp_near_target(
+    robot: PikaRobot,
+    target_pose: np.ndarray,
+    pos_tol_m: float,
+    rot_tol_rad: float,
+    timeout_sec: float,
+    poll_sec: float,
+    arm_command_mode: str,
+) -> dict:
+    target_pose = np.asarray(target_pose, dtype=np.float32)
+    deadline = time.time() + max(0.0, float(timeout_sec))
+    poll_sec = max(0.01, float(poll_sec))
+    attempts = 0
+    last_pose = None
+    last_pos_error = None
+    last_rot_error = None
+
+    while True:
+        attempts += 1
+        if arm_command_mode == "follow":
+            result = robot.follow_arm_to_pose(target_pose.astype(float).tolist(), verbose=False)
+            if result != 0:
+                raise RuntimeError(f"rm_movep_follow failed while waiting for TCP target, return code {result}")
+
+        current_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
+        pos_error, rot_error = tcp_pose_error(robot, current_pose, target_pose)
+        last_pose = current_pose
+        last_pos_error = pos_error
+        last_rot_error = rot_error
+
+        if pos_error <= pos_tol_m and rot_error <= rot_tol_rad:
+            return {
+                "reached": True,
+                "attempts": attempts,
+                "pos_error_m": pos_error,
+                "rot_error_rad": rot_error,
+                "current_pose": current_pose.tolist(),
+            }
+        if time.time() >= deadline:
+            return {
+                "reached": False,
+                "attempts": attempts,
+                "pos_error_m": last_pos_error,
+                "rot_error_rad": last_rot_error,
+                "current_pose": None if last_pose is None else last_pose.tolist(),
+            }
+        time.sleep(poll_sec)
+
+
+def _is_clipped(original: np.ndarray, clipped: np.ndarray) -> bool:
+    return not np.allclose(original, clipped, rtol=1e-5, atol=1e-6)
+
+
+def execute_pika_axis_test(
+    robot: PikaRobot,
+    axis: str,
+    distance_m: float,
+    arm_speed: int,
+    pika_to_rm_transform: np.ndarray,
+    arm_blocking: bool,
+):
+    current_pose = np.asarray(robot.get_current_arm_pose(), dtype=np.float32)
+    pika_delta_pose = np.zeros(6, dtype=np.float32)
+    axis_to_index = {"x": 0, "y": 1, "z": 2}
+    pika_delta_pose[axis_to_index[axis]] = float(distance_m)
+
+    pika_rel_mat = delta_pose_to_relative_mat(pika_delta_pose)
+    rm_rel_mat = transform_pose_mat(pika_rel_mat, pika_to_rm_transform)
+    rm_delta_pose = robot.arm_matrix_to_pose(rm_rel_mat)
+    target_pose = robot.apply_arm_delta_pose(current_pose, rm_delta_pose)
+
+    direction = "+" if distance_m >= 0 else "-"
+    print(f"Test mode: moving along Pika {direction}{axis} by {abs(distance_m):.4f} m")
+    print(f"Current RM TCP pose: {current_pose.tolist()}")
+    print(f"Pika delta pose: {pika_delta_pose.tolist()}")
+    print(f"RM relative xyz from Pika {direction}{axis}: {rm_rel_mat[:3, 3].astype(np.float32).tolist()}")
+    print(f"RM delta pose for rm_algo_pose_move: {rm_delta_pose.tolist()}")
+    print(f"Target RM TCP pose: {target_pose.tolist()}")
+    robot.move_arm_to_pose(target_pose.astype(float).tolist(), speed=arm_speed, block=arm_blocking)
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(description="Evaluate a trained Pika real-robot checkpoint.")
+    parser.add_argument("--checkpoint", "-c", type=Path, default=None, help="Path to diffusion_policy .ckpt")
+    parser.add_argument("--output-dir", type=Path, default=Path("pika_real_eval_output"))
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--load-only", action="store_true", help="Only load the checkpoint/policy; do not initialize hardware")
+    parser.add_argument(
+        "--test-pika-x",
+        action="store_true",
+        help="Move the arm once by +1 cm along the Pika +x axis, then exit. Does not load a checkpoint.",
+    )
+    parser.add_argument(
+        "--test-pika-y",
+        action="store_true",
+        help="Move the arm once by +1 cm along the Pika +y axis, then exit. Does not load a checkpoint.",
+    )
+    parser.add_argument(
+        "--test-pika-z",
+        action="store_true",
+        help="Move the arm once by +1 cm along the Pika +z axis, then exit. Does not load a checkpoint.",
+    )
+    parser.add_argument("--test-distance", type=float, default=0.01, help="Pika axis test distance in meters")
+    parser.add_argument("--num-inference-steps", type=int, default=None, help="Override policy diffusion inference steps")
+    parser.add_argument("--execute", action="store_true", help="Actually execute arm/gripper actions. Default is dry-run.")
+    parser.add_argument("--max-steps", type=int, default=100)
+    parser.add_argument("--control-hz", type=float, default=2.0)
+    parser.add_argument("--exec-action-steps", type=int, default=8, help="How many predicted actions to execute per policy call")
+    parser.add_argument("--arm-ip", default=DEFAULT_ARM_IP)
+    parser.add_argument("--arm-port", type=int, default=DEFAULT_ARM_PORT)
+    parser.add_argument("--arm-speed", type=int, default=15)
+    parser.add_argument(
+        "--arm-command-mode",
+        choices=["movel", "follow"],
+        default="movel",
+        help="Arm command API for policy actions. 'movel' keeps the existing rm_movel path; 'follow' uses rm_movep_follow.",
+    )
+    parser.add_argument(
+        "--arm-blocking",
+        action="store_true",
+        help="Use blocking rm_movel calls for policy/test actions. Ignored when --arm-command-mode=follow.",
+    )
+    parser.add_argument(
+        "--wait-before-obs",
+        dest="wait_before_obs",
+        action="store_true",
+        default=True,
+        help="Before each new observation, wait until TCP is near the previous executed target.",
+    )
+    parser.add_argument(
+        "--no-wait-before-obs",
+        dest="wait_before_obs",
+        action="store_false",
+        help="Disable waiting for TCP to approach the previous target before sampling the next observation.",
+    )
+    parser.add_argument("--tcp-pos-tol", type=float, default=0.005, help="TCP wait position tolerance in meters.")
+    parser.add_argument("--tcp-rot-tol", type=float, default=0.0872665, help="TCP wait rotation tolerance in radians.")
+    parser.add_argument("--tcp-wait-timeout-sec", type=float, default=2.0, help="Max TCP wait time before sampling obs anyway.")
+    parser.add_argument("--tcp-wait-poll-sec", type=float, default=0.05, help="TCP wait polling interval in seconds.")
+    parser.add_argument(
+        "--start-tcp-pose",
+        type=float,
+        nargs=6,
+        default=DEFAULT_START_TCP_POSE,
+        metavar=("X", "Y", "Z", "RX", "RY", "RZ"),
+        help="Absolute TCP pose used by --move-to-start before eval.",
+    )
+    parser.add_argument("--move-to-start", action="store_true", help="Move to --start-tcp-pose before eval.")
+    parser.add_argument("--gripper-port", default=DEFAULT_GRIPPER_PORT)
+    parser.add_argument("--camera-width", type=int, default=DEFAULT_CAMERA_WIDTH)
+    parser.add_argument("--camera-height", type=int, default=DEFAULT_CAMERA_HEIGHT)
+    parser.add_argument("--camera-fps", type=int, default=DEFAULT_CAMERA_FPS)
+    parser.add_argument("--fisheye-index", type=int, default=DEFAULT_FISHEYE_CAMERA_INDEX)
+    parser.add_argument("--realsense-serial", default=DEFAULT_REALSENSE_SERIAL_NUMBER)
+    parser.add_argument("--camera-warmup-frames", type=int, default=10)
+    parser.add_argument("--fisheye-timeout", type=float, default=5.0)
+    parser.add_argument("--pika-sdk-root", type=Path, default=DEFAULT_PIKA_SDK_ROOT)
+    parser.add_argument(
+        "--pika-origin-in-rm",
+        type=float,
+        nargs=3,
+        default=DEFAULT_PIKA_ORIGIN_IN_RM,
+        metavar=("X", "Y", "Z"),
+        help="Pika frame origin expressed in the RealMan TCP frame, in meters.",
+    )
+    parser.add_argument("--max-translation", type=float, default=0.02, help="Per-step Pika local xyz clip in meters")
+    parser.add_argument("--max-rotation", type=float, default=0.20, help="Per-step Pika local rotvec component clip in radians")
+    parser.add_argument("--gripper-min", type=float, default=0.0, help="Gripper lower clip in meters")
+    parser.add_argument("--gripper-max", type=float, default=0.10, help="Gripper upper clip in meters")
+    return parser
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    pika_origin_in_rm = np.asarray(args.pika_origin_in_rm, dtype=np.float32)
+    rm_to_pika_transform = build_rm_to_pika_transform(pika_origin_in_rm)
+    pika_to_rm_transform = build_pika_to_rm_transform(pika_origin_in_rm)
+
+    test_axes = [axis for axis, enabled in (("x", args.test_pika_x), ("y", args.test_pika_y), ("z", args.test_pika_z)) if enabled]
+    if len(test_axes) > 1:
+        parser.error("Use only one of --test-pika-x, --test-pika-y, or --test-pika-z")
+    if test_axes:
+        robot = PikaRobot(
+            arm_ip=args.arm_ip,
+            arm_port=args.arm_port,
+            gripper_port=args.gripper_port,
+            pika_sdk_root=args.pika_sdk_root,
+            arm_speed=args.arm_speed,
+        )
+        try:
+            robot.start(connect_arm=True, connect_gripper=False, connect_cameras=False)
+            execute_pika_axis_test(
+                robot,
+                axis=test_axes[0],
+                distance_m=args.test_distance,
+                arm_speed=args.arm_speed,
+                pika_to_rm_transform=pika_to_rm_transform,
+                arm_blocking=args.arm_blocking,
+            )
+        finally:
+            robot.close()
+        return 0
+
+    if args.checkpoint is None:
+        parser.error("--checkpoint is required unless an axis test mode is used")
+
+    device = torch.device(args.device)
+    policy, cfg = load_policy(args.checkpoint, device=device, output_dir=args.output_dir)
+    if args.num_inference_steps is not None:
+        policy.num_inference_steps = int(args.num_inference_steps)
+    shape_meta = OmegaConf.to_container(cfg.task.shape_meta, resolve=True)
+    n_obs_steps = int(
+        getattr(
+            cfg,
+            "n_obs_steps",
+            max(int(meta.get("horizon", 1)) for meta in shape_meta["obs"].values()),
+        )
+    )
+    dt = 1.0 / float(args.control_hz)
+
+    if args.load_only:
+        print(f"Loaded checkpoint: {args.checkpoint}")
+        print(f"device: {device}")
+        print(f"n_obs_steps: {n_obs_steps}")
+        print(f"shape_meta: {json.dumps(shape_meta, indent=2)}")
+        return 0
+
+    log_path = args.output_dir / f"real_eval_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+    history: dict[str, deque] = {}
+
+    robot = PikaRobot(
+        arm_ip=args.arm_ip,
+        arm_port=args.arm_port,
+        gripper_port=args.gripper_port,
+        camera_width=args.camera_width,
+        camera_height=args.camera_height,
+        camera_fps=args.camera_fps,
+        fisheye_camera_index=args.fisheye_index,
+        realsense_serial_number=args.realsense_serial,
+        pika_sdk_root=args.pika_sdk_root,
+        arm_speed=args.arm_speed,
+    )
+
+    try:
+        robot.start(
+            connect_arm=True,
+            connect_gripper=True,
+            connect_cameras=True,
+            enable_gripper=True,
+            camera_warmup_frames=args.camera_warmup_frames,
+            fisheye_timeout=args.fisheye_timeout,
+        )
+        if args.execute and args.move_to_start:
+            print(f"Move to start TCP pose before eval: {args.start_tcp_pose}")
+            robot.move_arm_to_pose(args.start_tcp_pose, speed=args.arm_speed, block=True)
+        start_rm_tcp_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
+        start_rm_tcp_pose_mat = robot.arm_pose_to_matrix(start_rm_tcp_pose)
+
+        mode = "EXECUTE" if args.execute else "DRY-RUN"
+        arm_mode = args.arm_command_mode
+        if args.arm_command_mode == "movel":
+            arm_mode += "/BLOCKING" if args.arm_blocking else "/NON-BLOCKING"
+        elif args.arm_blocking:
+            print("WARNING: --arm-blocking is ignored when --arm-command-mode=follow")
+        print(f"Starting real eval in {mode} mode ({arm_mode} arm commands). Log: {log_path}")
+
+        last_executed_target_pose = None
+        with log_path.open("w", encoding="utf-8") as f:
+            for step_idx in range(args.max_steps):
+                loop_start = time.time()
+                tcp_wait = None
+                if args.execute and args.wait_before_obs and last_executed_target_pose is not None:
+                    tcp_wait = wait_until_tcp_near_target(
+                        robot,
+                        last_executed_target_pose,
+                        pos_tol_m=args.tcp_pos_tol,
+                        rot_tol_rad=args.tcp_rot_tol,
+                        timeout_sec=args.tcp_wait_timeout_sec,
+                        poll_sec=args.tcp_wait_poll_sec,
+                        arm_command_mode=args.arm_command_mode,
+                    )
+                    print(
+                        f"[tcp-wait] step={step_idx} reached={tcp_wait['reached']} "
+                        f"pos_err_mm={tcp_wait['pos_error_m'] * 1000.0:.2f} "
+                        f"rot_err_deg={np.rad2deg(tcp_wait['rot_error_rad']):.2f} "
+                        f"attempts={tcp_wait['attempts']}"
+                    )
+                obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
+                append_obs(history, obs, n_obs_steps=n_obs_steps)
+                obs_batch = build_policy_obs_batch(
+                    history,
+                    shape_meta,
+                    device=device,
+                    rm_to_pika_transform=rm_to_pika_transform,
+                    start_rm_tcp_pose_mat=start_rm_tcp_pose_mat,
+                )
+
+                with torch.no_grad():
+                    result = policy.predict_action(obs_batch)
+                action_seq = result["action"][0].detach().cpu().numpy()
+                n_exec = min(args.exec_action_steps, len(action_seq))
+                base_rm_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
+                dry_run_pose = base_rm_pose.copy()
+
+                executed = []
+                for action_idx in range(n_exec):
+                    action_start = time.time()
+                    raw_action = action_seq[action_idx]
+                    model_pose7d = model_action_to_pose7d(raw_action)
+                    print(
+                        f"step={step_idx} action_idx={action_idx} "
+                        f"model_output_xyz_rotvec_gripper={format_float_list(model_pose7d)}"
+                    )
+                    action_base_pose = base_rm_pose if args.execute else dry_run_pose
+                    target_pose, gripper_distance, action_debug = relative_action_to_target_pose(
+                        raw_action,
+                        action_base_pose,
+                        robot=robot,
+                        max_translation=args.max_translation,
+                        max_rotation=args.max_rotation,
+                        pika_to_rm_transform=pika_to_rm_transform,
+                    )
+                    clipped_gripper = float(np.clip(gripper_distance, args.gripper_min, args.gripper_max))
+                    if _is_clipped(action_debug["pika_delta_pose"], action_debug["clipped_pika_delta_pose"]):
+                        print(
+                            f"WARNING: step={step_idx} action_idx={action_idx} "
+                            f"pika_delta clipped from {action_debug['pika_delta_pose'].tolist()} "
+                            f"to {action_debug['clipped_pika_delta_pose'].tolist()}"
+                        )
+                    if not np.isclose(gripper_distance, clipped_gripper, rtol=1e-5, atol=1e-6):
+                        print(
+                            f"WARNING: step={step_idx} action_idx={action_idx} "
+                            f"gripper clipped from {gripper_distance:.4f} to {clipped_gripper:.4f}"
+                    )
+                    if args.execute:
+                        execute_target_pose(
+                            robot,
+                            target_pose,
+                            clipped_gripper,
+                            arm_speed=args.arm_speed,
+                            arm_blocking=args.arm_blocking,
+                            arm_command_mode=args.arm_command_mode,
+                        )
+                        last_executed_target_pose = target_pose.copy()
+                    else:
+                        dry_run_pose = target_pose
+                    executed.append(
+                        {
+                            "raw_action": raw_action.tolist(),
+                            "target_pose": target_pose.tolist(),
+                            "pika_delta_pose": action_debug["pika_delta_pose"].tolist(),
+                            "clipped_pika_delta_pose": action_debug["clipped_pika_delta_pose"].tolist(),
+                            "rm_delta_pose": action_debug["rm_delta_pose"].tolist(),
+                            "gripper": clipped_gripper,
+                        }
+                    )
+                    action_elapsed = time.time() - action_start
+                    if action_idx < n_exec - 1 and action_elapsed < dt:
+                        time.sleep(dt - action_elapsed)
+
+                record = {
+                    "step": step_idx,
+                    "timestamp": time.time(),
+                    "execute": bool(args.execute),
+                    "arm_blocking": bool(args.arm_blocking),
+                    "arm_command_mode": args.arm_command_mode,
+                    "wait_before_obs": bool(args.wait_before_obs),
+                    "tcp_wait": tcp_wait,
+                    "actions": executed,
+                }
+                f.write(json.dumps(record) + "\n")
+                f.flush()
+
+                elapsed = time.time() - loop_start
+                if elapsed < dt:
+                    time.sleep(dt - elapsed)
+    finally:
+        robot.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

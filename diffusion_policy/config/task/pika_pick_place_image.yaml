@@ -1,0 +1,93 @@
+name: pika_pick_place_image
+
+image_shape: [3, 240, 320]
+dataset_path: /home/ubuntu/Documents/CodeField/zehao/lirui/pick_place_new
+
+camera_obs_latency: 0.0
+robot_obs_latency: 0.0
+gripper_obs_latency: 0.0
+obs_down_sample_steps: 1
+
+low_dim_obs_horizon: 2
+img_obs_horizon: 2
+action_horizon: 52
+ignore_proprioception: False
+
+shape_meta: &shape_meta
+  obs:
+    camera0_rgb:
+      shape: ${task.image_shape}
+      horizon: ${task.img_obs_horizon}
+      latency_steps: 0
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: rgb
+      ignore_by_policy: False
+    camera1_rgb:
+      shape: ${task.image_shape}
+      horizon: ${task.img_obs_horizon}
+      latency_steps: 0
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: rgb
+      ignore_by_policy: False
+    robot0_eef_pos:
+      shape: [3]
+      horizon: ${task.low_dim_obs_horizon}
+      latency_steps: ${task.robot_obs_latency}
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: low_dim
+      ignore_by_policy: ${task.ignore_proprioception}
+    robot0_eef_rot_axis_angle:
+      raw_shape: [3]
+      shape: [6]
+      horizon: ${task.low_dim_obs_horizon}
+      latency_steps: ${task.robot_obs_latency}
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: low_dim
+      rotation_rep: rotation_6d
+      ignore_by_policy: ${task.ignore_proprioception}
+    robot0_gripper_width:
+      shape: [1]
+      horizon: ${task.low_dim_obs_horizon}
+      latency_steps: ${task.gripper_obs_latency}
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: low_dim
+      ignore_by_policy: ${task.ignore_proprioception}
+    robot0_eef_rot_axis_angle_wrt_start:
+      raw_shape: [3]
+      shape: [6]
+      horizon: ${task.low_dim_obs_horizon}
+      latency_steps: ${task.robot_obs_latency}
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: low_dim
+      ignore_by_policy: ${task.ignore_proprioception}
+  action:
+    shape: [10]
+    horizon: ${task.action_horizon}
+    latency_steps: 0
+    down_sample_steps: ${task.obs_down_sample_steps}
+    rotation_rep: rotation_6d
+
+pose_repr: &pose_repr
+  obs_pose_repr: relative
+  action_pose_repr: relative
+
+env_runner:
+  _target_: diffusion_policy.env_runner.real_pusht_image_runner.RealPushTImageRunner
+
+dataset:
+  _target_: diffusion_policy.dataset.pika_pick_place_image_dataset.PikaPickPlaceImageDataset
+  shape_meta: *shape_meta
+  dataset_path: ${task.dataset_path}
+  horizon: ${task.action_horizon}
+  pad_before: ${eval:'${task.low_dim_obs_horizon}-1'}
+  pad_after: 7
+  n_obs_steps: ${task.low_dim_obs_horizon}
+  n_latency_steps: 0
+  seed: 42
+  val_ratio: 0.00
+  val_episodes: null
+  val_episode_ids: [0]
+  max_train_episodes: null
+  camera_sources:
+    camera0_rgb: camera/color/pikaFisheyeCamera
+    camera1_rgb: camera/color/pikaDepthCamera
