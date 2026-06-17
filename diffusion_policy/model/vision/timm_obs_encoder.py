@@ -83,11 +83,26 @@ class TimmObsEncoder(ModuleAttrMixin):
         key_shape_map = dict()
 
         assert global_pool == ''
+
+        image_shape = None
+        obs_shape_meta = shape_meta['obs']
+        for key, attr in obs_shape_meta.items():
+            shape = tuple(attr['shape'])
+            type = attr.get('type', 'low_dim')
+            if type == 'rgb':
+                assert image_shape is None or image_shape == shape[1:]
+                image_shape = shape[1:]
+
+        create_model_kwargs = dict()
+        if model_name.startswith('vit'):
+            create_model_kwargs['img_size'] = image_shape
+
         model = timm.create_model(
             model_name=model_name,
             pretrained=pretrained,
             global_pool=global_pool, # '' means no pooling
-            num_classes=0            # remove classification layer
+            num_classes=0,           # remove classification layer
+            **create_model_kwargs
         )
 
         if frozen:
@@ -128,14 +143,6 @@ class TimmObsEncoder(ModuleAttrMixin):
                     num_channels=x.num_features)
             )
         
-        image_shape = None
-        obs_shape_meta = shape_meta['obs']
-        for key, attr in obs_shape_meta.items():
-            shape = tuple(attr['shape'])
-            type = attr.get('type', 'low_dim')
-            if type == 'rgb':
-                assert image_shape is None or image_shape == shape[1:]
-                image_shape = shape[1:]
         if transforms is not None and not isinstance(transforms[0], torch.nn.Module):
             assert transforms[0].type == 'RandomCrop'
             ratio = transforms[0].ratio

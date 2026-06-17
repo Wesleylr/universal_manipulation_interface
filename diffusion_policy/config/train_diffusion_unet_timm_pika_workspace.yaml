@@ -31,11 +31,11 @@ policy:
   obs_encoder:
     _target_: diffusion_policy.model.vision.timm_obs_encoder.TimmObsEncoder
     shape_meta: ${shape_meta}
-    model_name: 'convnext_base.clip_laion2b_augreg_ft_in12k'
+    model_name: 'vit_base_patch14_dinov2'
     pretrained: True
-    frozen: False
+    frozen: True
     global_pool: ''
-    feature_aggregation: 'soft_attention'
+    feature_aggregation: null
     position_encording: 'sinusoidal'
     downsample_ratio: 32
     transforms: null
