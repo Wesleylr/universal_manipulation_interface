@@ -45,21 +45,20 @@ OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 DEFAULT_START_TCP_POSE = [0.269801, 0.073681, 0.350999, -2.747, 0.58, -2.567]
 
-# Pika/DP pose axes expressed in the RealMan TCP frame:
-#   x_pika = [0, 0, 1]
-#   y_pika = [-1/2, sqrt(3)/2, 0]
-#   z_pika = [-sqrt(3)/2, -1/2, 0]
-SQRT3 = np.sqrt(3.0)
+# RealMan -> Pika frame rotation after the gripper remount:
+#   Pika +x = RealMan TCP +z
+#   Pika +y = RealMan TCP -x
+#   Pika +z = RealMan TCP -y
+# Equivalently, RealMan +y = Pika -z.
 RM_TO_PIKA_ROT = np.array(
     [
         [0.0, 0.0, 1.0],
-        [-0.5, SQRT3 / 2.0, 0.0],
-        [-SQRT3 / 2.0, -0.5, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
     ],
     dtype=np.float32,
 )
 PIKA_TO_RM_ROT = RM_TO_PIKA_ROT.T
-DEFAULT_PIKA_ORIGIN_IN_RM = [0.0, 0.0, 0.20]
 
 
 def load_policy(ckpt_path: Path, device: torch.device, output_dir: Path):
@@ -85,11 +84,9 @@ def image_to_tensor(image_bgr: np.ndarray, shape) -> torch.Tensor:
     return torch.from_numpy(image)
 
 
-def build_frame_transform(rotation: np.ndarray, translation: np.ndarray | None = None) -> np.ndarray:
+def build_frame_transform(rotation: np.ndarray) -> np.ndarray:
     tf = np.eye(4, dtype=np.float32)
     tf[:3, :3] = np.asarray(rotation, dtype=np.float32)
-    if translation is not None:
-        tf[:3, 3] = np.asarray(translation, dtype=np.float32)
     return tf
 
 
@@ -98,15 +95,12 @@ def transform_pose_mat(pose_mat: np.ndarray, frame_transform: np.ndarray) -> np.
     return frame_transform @ pose_mat @ np.linalg.inv(frame_transform)
 
 
-def build_rm_to_pika_transform(pika_origin_in_rm: np.ndarray) -> np.ndarray:
-    rm_to_pika = np.eye(4, dtype=np.float32)
-    rm_to_pika[:3, :3] = RM_TO_PIKA_ROT
-    rm_to_pika[:3, 3] = -(RM_TO_PIKA_ROT @ np.asarray(pika_origin_in_rm, dtype=np.float32))
-    return rm_to_pika
+def build_rm_to_pika_transform() -> np.ndarray:
+    return build_frame_transform(RM_TO_PIKA_ROT)
 
 
-def build_pika_to_rm_transform(pika_origin_in_rm: np.ndarray) -> np.ndarray:
-    return build_frame_transform(PIKA_TO_RM_ROT, np.asarray(pika_origin_in_rm, dtype=np.float32))
+def build_pika_to_rm_transform() -> np.ndarray:
+    return build_frame_transform(PIKA_TO_RM_ROT)
 
 
 def mat_to_rot6d(mat: np.ndarray) -> np.ndarray:
@@ -428,7 +422,7 @@ def build_arg_parser():
     parser.add_argument("--execute", action="store_true", help="Actually execute arm/gripper actions. Default is dry-run.")
     parser.add_argument("--max-steps", type=int, default=100)
     parser.add_argument("--control-hz", type=float, default=2.0)
-    parser.add_argument("--exec-action-steps", type=int, default=8, help="How many predicted actions to execute per policy call")
+    parser.add_argument("--exec-action-steps", type=int, default=16, help="How many predicted actions to execute per policy call")
     parser.add_argument("--arm-ip", default=DEFAULT_ARM_IP)
     parser.add_argument("--arm-port", type=int, default=DEFAULT_ARM_PORT)
     parser.add_argument("--arm-speed", type=int, default=15)
@@ -478,16 +472,8 @@ def build_arg_parser():
     parser.add_argument("--camera-warmup-frames", type=int, default=10)
     parser.add_argument("--fisheye-timeout", type=float, default=5.0)
     parser.add_argument("--pika-sdk-root", type=Path, default=DEFAULT_PIKA_SDK_ROOT)
-    parser.add_argument(
-        "--pika-origin-in-rm",
-        type=float,
-        nargs=3,
-        default=DEFAULT_PIKA_ORIGIN_IN_RM,
-        metavar=("X", "Y", "Z"),
-        help="Pika frame origin expressed in the RealMan TCP frame, in meters.",
-    )
-    parser.add_argument("--max-translation", type=float, default=0.02, help="Per-step Pika local xyz clip in meters")
-    parser.add_argument("--max-rotation", type=float, default=0.20, help="Per-step Pika local rotvec component clip in radians")
+    parser.add_argument("--max-translation", type=float, default=0.5, help="Per-step Pika local xyz clip in meters")
+    parser.add_argument("--max-rotation", type=float, default=0.5, help="Per-step Pika local rotvec component clip in radians")
     parser.add_argument("--gripper-min", type=float, default=0.0, help="Gripper lower clip in meters")
     parser.add_argument("--gripper-max", type=float, default=0.10, help="Gripper upper clip in meters")
     return parser
@@ -497,9 +483,8 @@ def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    pika_origin_in_rm = np.asarray(args.pika_origin_in_rm, dtype=np.float32)
-    rm_to_pika_transform = build_rm_to_pika_transform(pika_origin_in_rm)
-    pika_to_rm_transform = build_pika_to_rm_transform(pika_origin_in_rm)
+    rm_to_pika_transform = build_rm_to_pika_transform()
+    pika_to_rm_transform = build_pika_to_rm_transform()
 
     test_axes = [axis for axis, enabled in (("x", args.test_pika_x), ("y", args.test_pika_y), ("z", args.test_pika_z)) if enabled]
     if len(test_axes) > 1:
