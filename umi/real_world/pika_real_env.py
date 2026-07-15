@@ -17,6 +17,8 @@ DEFAULT_ARM_IP = "192.168.1.18"
 DEFAULT_ARM_PORT = 8080
 DEFAULT_ARM_DELTA_POSE = [0.0, 0.0, 0.0, 0.2, 0.0, 0.0]
 DEFAULT_ARM_SPEED = 5
+DEFAULT_ARM_CONNECT_RETRIES = 10
+DEFAULT_ARM_CONNECT_RETRY_DELAY_SEC = 1.0
 
 DEFAULT_GRIPPER_PORT = "/dev/ttyUSB60"
 DEFAULT_GRIPPER_DISTANCE_M = 0.09
@@ -28,8 +30,8 @@ DEFAULT_REALSENSE_SERIAL_NUMBER = None
 DEFAULT_CAMERA_OUTPUT_DIR = Path("gripper_camera_output")
 DEFAULT_PIKA_SDK_ROOT = Path("/home/ubuntu/Documents/CodeField/zehao/pika_sdk")
 
-GRIPPER_OFFSET_MID_MM = 5.0
-GRIPPER_OFFSET_LOW_MM = 8.0
+GRIPPER_OFFSET_MID_MM = 2.0
+GRIPPER_OFFSET_LOW_MM = 10.0
 
 
 def _matrix_to_numpy(matrix):
@@ -53,6 +55,8 @@ class PikaRobot:
         arm_delta_pose=None,
         arm_pose=None,
         arm_speed=DEFAULT_ARM_SPEED,
+        arm_connect_retries=DEFAULT_ARM_CONNECT_RETRIES,
+        arm_connect_retry_delay_sec=DEFAULT_ARM_CONNECT_RETRY_DELAY_SEC,
         gripper_distance_m=DEFAULT_GRIPPER_DISTANCE_M,
     ):
         self.arm_ip = arm_ip
@@ -68,6 +72,8 @@ class PikaRobot:
             arm_delta_pose = arm_pose
         self.arm_delta_pose = list(arm_delta_pose) if arm_delta_pose is not None else list(DEFAULT_ARM_DELTA_POSE)
         self.arm_speed = int(arm_speed)
+        self.arm_connect_retries = int(arm_connect_retries)
+        self.arm_connect_retry_delay_sec = float(arm_connect_retry_delay_sec)
         self.gripper_distance_m = gripper_distance_m
 
         self._arm = None
@@ -110,15 +116,38 @@ class PikaRobot:
         RoboticArm = rm_robot_interface.RoboticArm
         rm_thread_mode_e = rm_robot_interface.rm_thread_mode_e
 
-        arm = RoboticArm(rm_thread_mode_e.RM_TRIPLE_MODE_E)
-        handle = arm.rm_create_robot_arm(self.arm_ip, self.arm_port)
-        if handle is None or getattr(handle, "id", -1) < 0:
-            raise RuntimeError(f"Failed to connect to robot arm at {self.arm_ip}:{self.arm_port}")
+        attempts = max(1, self.arm_connect_retries)
+        last_error = None
+        for attempt in range(1, attempts + 1):
+            arm = RoboticArm(rm_thread_mode_e.RM_TRIPLE_MODE_E)
+            handle = None
+            try:
+                handle = arm.rm_create_robot_arm(self.arm_ip, self.arm_port)
+                if handle is not None and getattr(handle, "id", -1) >= 0:
+                    self._arm = arm
+                    self._arm_handle = handle
+                    print(f"Arm handle id: {handle.id}")
+                    return arm
+                last_error = f"invalid handle: {handle}"
+            except Exception as exc:
+                last_error = exc
 
-        self._arm = arm
-        self._arm_handle = handle
-        print(f"Arm handle id: {handle.id}")
-        return arm
+            try:
+                arm.rm_delete_robot_arm()
+            except Exception:
+                pass
+
+            if attempt < attempts:
+                print(
+                    f"Arm connection attempt {attempt}/{attempts} failed "
+                    f"for {self.arm_ip}:{self.arm_port}: {last_error}. Retrying..."
+                )
+                time.sleep(self.arm_connect_retry_delay_sec)
+
+        raise RuntimeError(
+            f"Failed to connect to robot arm at {self.arm_ip}:{self.arm_port} "
+            f"after {attempts} attempts. Last error: {last_error}"
+        )
 
     def _require_arm(self):
         if self._arm is None:

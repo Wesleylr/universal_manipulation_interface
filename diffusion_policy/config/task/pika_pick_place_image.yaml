@@ -1,7 +1,11 @@
 name: pika_pick_place_image
 
 image_shape: [3, 240, 320]
-dataset_path: /home/ubuntu/Documents/CodeField/zehao/lirui/pick_place_new
+depth_shape: [2, 240, 320]
+depth_scale: 0.001
+depth_min_m: 0.01
+depth_max_m: 0.8
+dataset_path: /inspire/hdd/project/robot-dna/baojiachun-CZXS25130063/lirui/place_tissue_merged
 
 camera_obs_latency: 0.0
 robot_obs_latency: 0.0
@@ -10,7 +14,7 @@ obs_down_sample_steps: 1
 
 low_dim_obs_horizon: 2
 img_obs_horizon: 2
-action_horizon: 52
+action_horizon: 24
 ignore_proprioception: False
 
 shape_meta: &shape_meta
@@ -28,6 +32,16 @@ shape_meta: &shape_meta
       latency_steps: 0
       down_sample_steps: ${task.obs_down_sample_steps}
       type: rgb
+      ignore_by_policy: False
+    camera1_depth:
+      shape: ${task.depth_shape}
+      horizon: ${task.img_obs_horizon}
+      latency_steps: 0
+      down_sample_steps: ${task.obs_down_sample_steps}
+      type: depth
+      depth_scale: ${task.depth_scale}
+      depth_min_m: ${task.depth_min_m}
+      depth_max_m: ${task.depth_max_m}
       ignore_by_policy: False
     robot0_eef_pos:
       shape: [3]
@@ -86,8 +100,12 @@ dataset:
   seed: 42
   val_ratio: 0.00
   val_episodes: null
-  val_episode_ids: [0]
+  val_episode_ids: [0, 34]
   max_train_episodes: null
   camera_sources:
     camera0_rgb: camera/color/pikaFisheyeCamera
     camera1_rgb: camera/color/pikaDepthCamera
+    camera1_depth: camera/depth/pikaDepthCamera
+  depth_scale: ${task.depth_scale}
+  depth_min_m: ${task.depth_min_m}
+  depth_max_m: ${task.depth_max_m}

@@ -68,6 +68,10 @@ class TimmObsEncoder(ModuleAttrMixin):
             feature_aggregation: str='spatial_embedding',
             downsample_ratio: int=32,
             position_encording: str='learnable',
+            depth_model_name: str='resnet18.a1_in1k',
+            depth_pretrained: bool=False,
+            depth_frozen: bool=False,
+            depth_global_pool: str='avg',
 
         ):
         """
@@ -77,6 +81,7 @@ class TimmObsEncoder(ModuleAttrMixin):
         super().__init__()
         
         rgb_keys = list()
+        depth_keys = list()
         low_dim_keys = list()
         key_model_map = nn.ModuleDict()
         key_transform_map = nn.ModuleDict()
@@ -94,24 +99,26 @@ class TimmObsEncoder(ModuleAttrMixin):
                 image_shape = shape[1:]
 
         create_model_kwargs = dict()
-        if model_name.startswith('vit'):
+        if image_shape is not None and model_name.startswith('vit'):
             create_model_kwargs['img_size'] = image_shape
 
-        model = timm.create_model(
-            model_name=model_name,
-            pretrained=pretrained,
-            global_pool=global_pool, # '' means no pooling
-            num_classes=0,           # remove classification layer
-            **create_model_kwargs
-        )
+        model = None
+        if image_shape is not None:
+            model = timm.create_model(
+                model_name=model_name,
+                pretrained=pretrained,
+                global_pool=global_pool, # '' means no pooling
+                num_classes=0,           # remove classification layer
+                **create_model_kwargs
+            )
 
-        if frozen:
+        if frozen and model is not None:
             assert pretrained
             for param in model.parameters():
                 param.requires_grad = False
         
         feature_dim = None
-        if model_name.startswith('resnet'):
+        if model is not None and model_name.startswith('resnet'):
             # the last layer is nn.Identity() because num_classes is 0
             # second last layer is AdaptivePool2d, which is also identity because global_pool is empty
             if downsample_ratio == 32:
@@ -124,7 +131,7 @@ class TimmObsEncoder(ModuleAttrMixin):
                 feature_dim = 256
             else:
                 raise NotImplementedError(f"Unsupported downsample_ratio: {downsample_ratio}")
-        elif model_name.startswith('convnext'):
+        elif model is not None and model_name.startswith('convnext'):
             # the last layer is nn.Identity() because num_classes is 0
             # second last layer is AdaptivePool2d, which is also identity because global_pool is empty
             if downsample_ratio == 32:
@@ -134,7 +141,7 @@ class TimmObsEncoder(ModuleAttrMixin):
             else:
                 raise NotImplementedError(f"Unsupported downsample_ratio: {downsample_ratio}")
 
-        if use_group_norm and not pretrained:
+        if model is not None and use_group_norm and not pretrained:
             model = replace_submodules(
                 root_module=model,
                 predicate=lambda x: isinstance(x, nn.BatchNorm2d),
@@ -151,6 +158,14 @@ class TimmObsEncoder(ModuleAttrMixin):
                 torchvision.transforms.Resize(size=image_shape[0], antialias=True)
             ] + transforms[1:]
         transform = nn.Identity() if transforms is None else torch.nn.Sequential(*transforms)
+        if imagenet_norm:
+            transform = nn.Sequential(
+                transform,
+                torchvision.transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406],
+                    std=[0.229, 0.224, 0.225],
+                ),
+            )
 
         for key, attr in obs_shape_meta.items():
             shape = tuple(attr['shape'])
@@ -164,29 +179,56 @@ class TimmObsEncoder(ModuleAttrMixin):
 
                 this_transform = transform
                 key_transform_map[key] = this_transform
+            elif type == 'depth':
+                depth_keys.append(key)
+                depth_model = timm.create_model(
+                    model_name=depth_model_name,
+                    pretrained=depth_pretrained,
+                    global_pool=depth_global_pool,
+                    num_classes=0,
+                    in_chans=shape[0],
+                )
+                if depth_frozen:
+                    assert depth_pretrained
+                    for param in depth_model.parameters():
+                        param.requires_grad = False
+                if use_group_norm and not depth_pretrained:
+                    depth_model = replace_submodules(
+                        root_module=depth_model,
+                        predicate=lambda x: isinstance(x, nn.BatchNorm2d),
+                        func=lambda x: nn.GroupNorm(
+                            num_groups=(x.num_features // 16) if (x.num_features % 16 == 0) else (x.num_features // 8),
+                            num_channels=x.num_features)
+                    )
+                key_model_map[key] = depth_model
+                key_transform_map[key] = nn.Identity()
             elif type == 'low_dim':
                 if not attr.get('ignore_by_policy', False):
                     low_dim_keys.append(key)
             else:
                 raise RuntimeError(f"Unsupported obs type: {type}")
         
-        feature_map_shape = [x // downsample_ratio for x in image_shape]
+        feature_map_shape = None if image_shape is None else [x // downsample_ratio for x in image_shape]
             
         rgb_keys = sorted(rgb_keys)
+        depth_keys = sorted(depth_keys)
         low_dim_keys = sorted(low_dim_keys)
         print('rgb keys:         ', rgb_keys)
+        print('depth keys:       ', depth_keys)
         print('low_dim_keys keys:', low_dim_keys)
 
         self.model_name = model_name
+        self.depth_model_name = depth_model_name
         self.shape_meta = shape_meta
         self.key_model_map = key_model_map
         self.key_transform_map = key_transform_map
         self.share_rgb_model = share_rgb_model
         self.rgb_keys = rgb_keys
+        self.depth_keys = depth_keys
         self.low_dim_keys = low_dim_keys
         self.key_shape_map = key_shape_map
         self.feature_aggregation = feature_aggregation
-        if model_name.startswith('vit'):
+        if model is not None and model_name.startswith('vit'):
             # assert self.feature_aggregation is None # vit uses the CLS token
             if self.feature_aggregation == 'all_tokens':
                 # Use all tokens from ViT
@@ -201,8 +243,10 @@ class TimmObsEncoder(ModuleAttrMixin):
                 nn.Softmax(dim=1)
             )
         elif self.feature_aggregation == 'spatial_embedding':
+            assert feature_map_shape is not None
             self.spatial_embedding = torch.nn.Parameter(torch.randn(feature_map_shape[0] * feature_map_shape[1], feature_dim))
         elif self.feature_aggregation == 'transformer':
+            assert feature_map_shape is not None
             if position_encording == 'learnable':
                 self.position_embedding = torch.nn.Parameter(torch.randn(feature_map_shape[0] * feature_map_shape[1] + 1, feature_dim))
             elif position_encording == 'sinusoidal':
@@ -216,6 +260,7 @@ class TimmObsEncoder(ModuleAttrMixin):
                 encoder_layer=nn.TransformerEncoderLayer(d_model=feature_dim, nhead=4),
                 num_layers=4)
         elif self.feature_aggregation == 'attention_pool_2d':
+            assert feature_map_shape is not None
             self.attention_pool_2d = AttentionPool2d(
                 spacial_dim=feature_map_shape[0],
                 embed_dim=feature_dim,
@@ -273,6 +318,18 @@ class TimmObsEncoder(ModuleAttrMixin):
             img = self.key_transform_map[key](img)
             raw_feature = self.key_model_map[key](img)
             feature = self.aggregate_feature(raw_feature)
+            assert len(feature.shape) == 2 and feature.shape[0] == B * T
+            features.append(feature.reshape(B, -1))
+
+        # process depth input
+        for key in self.depth_keys:
+            depth = obs_dict[key]
+            B, T = depth.shape[:2]
+            assert B == batch_size
+            assert depth.shape[2:] == self.key_shape_map[key]
+            depth = depth.reshape(B*T, *depth.shape[2:])
+            depth = self.key_transform_map[key](depth)
+            feature = self.key_model_map[key](depth)
             assert len(feature.shape) == 2 and feature.shape[0] == B * T
             features.append(feature.reshape(B, -1))
 

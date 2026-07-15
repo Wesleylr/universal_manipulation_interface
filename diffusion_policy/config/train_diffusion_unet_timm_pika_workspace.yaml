@@ -31,17 +31,21 @@ policy:
   obs_encoder:
     _target_: diffusion_policy.model.vision.timm_obs_encoder.TimmObsEncoder
     shape_meta: ${shape_meta}
-    model_name: 'vit_base_patch14_dinov2'
+    model_name: 'convnext_base.clip_laion2b_augreg_ft_in12k'
     pretrained: True
     frozen: True
     global_pool: ''
-    feature_aggregation: null
+    feature_aggregation: 'soft_attention'
     position_encording: 'sinusoidal'
     downsample_ratio: 32
     transforms: null
     use_group_norm: True
     share_rgb_model: False
     imagenet_norm: True
+    depth_model_name: 'resnet18.a1_in1k'
+    depth_pretrained: False
+    depth_frozen: False
+    depth_global_pool: 'avg'
 
   num_inference_steps: 16
   obs_as_global_cond: True
@@ -92,7 +96,7 @@ training:
   num_epochs: 300
   gradient_accumulate_every: 1
   use_ema: True
-  freeze_encoder: True
+  freeze_encoder: False
   rollout_every: 10
   checkpoint_every: 10
   val_every: 5

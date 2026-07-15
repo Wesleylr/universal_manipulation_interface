@@ -58,7 +58,7 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
         #     cfg.optimizer, params=self.model.parameters())
 
         obs_encorder_lr = cfg.optimizer.lr
-        if cfg.policy.obs_encoder.pretrained:
+        if cfg.policy.obs_encoder.pretrained and not cfg.policy.obs_encoder.frozen:
             obs_encorder_lr *= 0.1
             print('==> reduce pretrained obs_encorder\'s lr')
         obs_encorder_params = list()

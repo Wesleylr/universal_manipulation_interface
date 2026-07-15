@@ -61,13 +61,23 @@ def parse_args() -> argparse.Namespace:
 def load_policy(ckpt_path: Path, device: torch.device, output_dir: Path, model_choice: str):
     payload = torch.load(ckpt_path.open("rb"), pickle_module=dill, map_location="cpu")
     cfg = payload["cfg"]
-    original_encoder_pretrained = bool(cfg.policy.obs_encoder.pretrained)
-    original_encoder_frozen = bool(cfg.policy.obs_encoder.frozen)
+    original_encoder_pretrained = bool(cfg.policy.obs_encoder.pretrained) if "pretrained" in cfg.policy.obs_encoder else None
+    original_encoder_frozen = bool(cfg.policy.obs_encoder.frozen) if "frozen" in cfg.policy.obs_encoder else None
+    original_depth_pretrained = (
+        bool(cfg.policy.obs_encoder.depth_pretrained) if "depth_pretrained" in cfg.policy.obs_encoder else None
+    )
+    original_depth_frozen = bool(cfg.policy.obs_encoder.depth_frozen) if "depth_frozen" in cfg.policy.obs_encoder else None
 
     # The checkpoint state_dict already contains encoder weights. Avoid network
     # downloads during timm model construction on machines without cached weights.
-    cfg.policy.obs_encoder.pretrained = False
-    cfg.policy.obs_encoder.frozen = False
+    if "pretrained" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.pretrained = False
+    if "frozen" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.frozen = False
+    if "depth_pretrained" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.depth_pretrained = False
+    if "depth_frozen" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.depth_frozen = False
 
     workspace_cls = hydra.utils.get_class(cfg._target_)
     workspace: BaseWorkspace = workspace_cls(cfg, output_dir=str(output_dir))
@@ -88,7 +98,15 @@ def load_policy(ckpt_path: Path, device: torch.device, output_dir: Path, model_c
 
     policy.to(device)
     policy.eval()
-    return policy, cfg, model_name, original_encoder_pretrained, original_encoder_frozen
+    return (
+        policy,
+        cfg,
+        model_name,
+        original_encoder_pretrained,
+        original_encoder_frozen,
+        original_depth_pretrained,
+        original_depth_frozen,
+    )
 
 
 def build_dataset(cfg: OmegaConf, dataset_path: Path, include_original_val_split: bool):
@@ -196,7 +214,15 @@ def main() -> int:
     np.random.seed(args.seed)
     device = torch.device(args.device)
 
-    policy, cfg, selected_model, original_encoder_pretrained, original_encoder_frozen = load_policy(
+    (
+        policy,
+        cfg,
+        selected_model,
+        original_encoder_pretrained,
+        original_encoder_frozen,
+        original_depth_pretrained,
+        original_depth_frozen,
+    ) = load_policy(
         args.checkpoint, device, args.output_dir, args.model
     )
     if args.num_inference_steps is not None:
@@ -215,8 +241,13 @@ def main() -> int:
             "max_samples": args.max_samples,
             "dataset_len_after_split": int(len(dataset)),
             "encoder_model_name": str(cfg.policy.obs_encoder.model_name),
+            "depth_encoder_model_name": str(cfg.policy.obs_encoder.depth_model_name)
+            if "depth_model_name" in cfg.policy.obs_encoder
+            else None,
             "checkpoint_encoder_pretrained": original_encoder_pretrained,
             "checkpoint_encoder_frozen": original_encoder_frozen,
+            "checkpoint_depth_encoder_pretrained": original_depth_pretrained,
+            "checkpoint_depth_encoder_frozen": original_depth_frozen,
             "pretrained_init_skipped": True,
         }
     )

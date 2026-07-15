@@ -45,11 +45,93 @@ OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 DEFAULT_START_TCP_POSE = [0.269801, 0.073681, 0.350999, -2.747, 0.58, -2.567]
 
+
+def _video_index_from_path(path: Path):
+    try:
+        resolved = path.resolve()
+    except FileNotFoundError:
+        return None
+    name = resolved.name
+    if not name.startswith("video"):
+        return None
+    value = name[len("video"):]
+    return int(value) if value.isdigit() else None
+
+
+def _iter_fisheye_camera_candidates():
+    """Return likely fisheye /dev/video indices, with non-RealSense USB cameras first."""
+    seen = set()
+
+    by_id = Path("/dev/v4l/by-id")
+    if by_id.exists():
+        links = sorted(by_id.iterdir(), key=lambda p: p.name)
+        preferred = []
+        fallback = []
+        for link in links:
+            lower = link.name.lower()
+            if "realsense" in lower or "intel" in lower or "depth" in lower:
+                continue
+            idx = _video_index_from_path(link)
+            if idx is None:
+                continue
+            item = (idx, str(link))
+            if "video-index0" in lower or "index0" in lower:
+                preferred.append(item)
+            else:
+                fallback.append(item)
+        for idx, source in preferred + fallback:
+            if idx not in seen:
+                seen.add(idx)
+                yield idx, source
+
+    by_path = Path("/dev/v4l/by-path")
+    if by_path.exists():
+        for link in sorted(by_path.iterdir(), key=lambda p: p.name):
+            lower = link.name.lower()
+            if "video-index0" not in lower and "index0" not in lower:
+                continue
+            idx = _video_index_from_path(link)
+            if idx is not None and idx not in seen:
+                seen.add(idx)
+                yield idx, str(link)
+
+    for dev in sorted(Path("/dev").glob("video*"), key=lambda p: p.name):
+        idx = _video_index_from_path(dev)
+        if idx is not None and idx not in seen:
+            seen.add(idx)
+            yield idx, str(dev)
+
+
+def detect_fisheye_camera_index(width: int, height: int, fps: int):
+    errors = []
+    for idx, source in _iter_fisheye_camera_candidates():
+        cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+        try:
+            if not cap.isOpened():
+                errors.append(f"{source} -> {idx}: open failed")
+                continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+            cap.set(cv2.CAP_PROP_FPS, int(fps))
+            ok, frame = cap.read()
+            shape = None if frame is None else tuple(frame.shape)
+            if ok and frame is not None:
+                print(f"Auto-detected fisheye camera index {idx} from {source}, frame_shape={shape}")
+                return idx
+            errors.append(f"{source} -> {idx}: read failed, frame_shape={shape}")
+        finally:
+            cap.release()
+
+    details = "\n".join(errors) if errors else "No /dev/video* candidates found."
+    raise RuntimeError(f"Failed to auto-detect fisheye camera index. Candidates tried:\n{details}")
+
+
 # RealMan -> Pika frame rotation after the gripper remount:
 #   Pika +x = RealMan TCP +z
 #   Pika +y = RealMan TCP -x
 #   Pika +z = RealMan TCP -y
 # Equivalently, RealMan +y = Pika -z.
+# Pika origin is offset 15 cm along RealMan TCP +z from the RealMan TCP origin.
 RM_TO_PIKA_ROT = np.array(
     [
         [0.0, 0.0, 1.0],
@@ -59,11 +141,20 @@ RM_TO_PIKA_ROT = np.array(
     dtype=np.float32,
 )
 PIKA_TO_RM_ROT = RM_TO_PIKA_ROT.T
+PIKA_ORIGIN_IN_RM = np.array([0.0, 0.0, 0.15], dtype=np.float32)
 
 
 def load_policy(ckpt_path: Path, device: torch.device, output_dir: Path):
     payload = torch.load(open(ckpt_path, "rb"), pickle_module=dill, map_location="cpu")
     cfg = payload["cfg"]
+    if "pretrained" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.pretrained = False
+    if "frozen" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.frozen = False
+    if "depth_pretrained" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.depth_pretrained = False
+    if "depth_frozen" in cfg.policy.obs_encoder:
+        cfg.policy.obs_encoder.depth_frozen = False
     workspace_cls = hydra.utils.get_class(cfg._target_)
     workspace: BaseWorkspace = workspace_cls(cfg, output_dir=str(output_dir))
     workspace.load_payload(payload, exclude_keys=None, include_keys=None)
@@ -84,9 +175,47 @@ def image_to_tensor(image_bgr: np.ndarray, shape) -> torch.Tensor:
     return torch.from_numpy(image)
 
 
-def build_frame_transform(rotation: np.ndarray) -> np.ndarray:
+def depth_to_tensor(depth_raw: np.ndarray, meta: dict) -> torch.Tensor:
+    channels, height, width = [int(x) for x in meta["shape"]]
+    depth_scale = float(meta.get("depth_scale", 1.0e-4))
+    depth_min_m = float(meta.get("depth_min_m", 0.03))
+    depth_max_m = float(meta.get("depth_max_m", 1.5))
+    if depth_min_m >= depth_max_m:
+        raise ValueError(f"depth_min_m must be smaller than depth_max_m, got {depth_min_m} >= {depth_max_m}")
+
+    if depth_raw.ndim == 3:
+        depth_raw = depth_raw[..., 0]
+    raw = depth_raw.astype(np.float32)
+    depth_m = raw * np.float32(depth_scale)
+    valid = np.isfinite(depth_m) & (raw > 0) & (raw < 65535)
+    valid &= (depth_m >= depth_min_m) & (depth_m <= depth_max_m)
+
+    clipped = np.clip(depth_m, depth_min_m, depth_max_m)
+    clipped[~valid] = depth_max_m
+    depth_norm = (clipped - depth_min_m) / max(depth_max_m - depth_min_m, 1e-6)
+    valid_f = valid.astype(np.float32)
+
+    depth_norm = cv2.resize(depth_norm, (width, height), interpolation=cv2.INTER_AREA).astype(np.float32)
+    valid_f = cv2.resize(valid_f, (width, height), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+
+    if channels == 1:
+        result = depth_norm[None]
+    elif channels == 2:
+        result = np.stack([depth_norm, valid_f], axis=0)
+    elif channels == 3:
+        result = np.stack([depth_norm, valid_f, depth_norm * valid_f], axis=0)
+    else:
+        raise ValueError(f"Unsupported depth obs channels: {channels}")
+    return torch.from_numpy(result.astype(np.float32))
+
+
+def build_frame_transform(rotation: np.ndarray, target_origin_in_source: np.ndarray | None = None) -> np.ndarray:
+    """Build a coordinate transform from source-frame coordinates to target-frame coordinates."""
+    rotation = np.asarray(rotation, dtype=np.float32)
     tf = np.eye(4, dtype=np.float32)
-    tf[:3, :3] = np.asarray(rotation, dtype=np.float32)
+    tf[:3, :3] = rotation
+    if target_origin_in_source is not None:
+        tf[:3, 3] = -rotation @ np.asarray(target_origin_in_source, dtype=np.float32)
     return tf
 
 
@@ -96,11 +225,11 @@ def transform_pose_mat(pose_mat: np.ndarray, frame_transform: np.ndarray) -> np.
 
 
 def build_rm_to_pika_transform() -> np.ndarray:
-    return build_frame_transform(RM_TO_PIKA_ROT)
+    return build_frame_transform(RM_TO_PIKA_ROT, target_origin_in_source=PIKA_ORIGIN_IN_RM)
 
 
 def build_pika_to_rm_transform() -> np.ndarray:
-    return build_frame_transform(PIKA_TO_RM_ROT)
+    return np.linalg.inv(build_rm_to_pika_transform()).astype(np.float32)
 
 
 def mat_to_rot6d(mat: np.ndarray) -> np.ndarray:
@@ -166,7 +295,90 @@ def delta_pose_to_relative_mat(delta_pose: np.ndarray) -> np.ndarray:
     return mat
 
 
-def capture_raw_observation(robot: PikaRobot, shape_meta: dict, fisheye_timeout: float):
+def _resize_vis_image(image: np.ndarray, target_width: int) -> np.ndarray:
+    image = np.asarray(image)
+    if image.ndim == 2:
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    height, width = image.shape[:2]
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image shape for visualization: {image.shape}")
+    target_width = max(1, int(target_width))
+    target_height = max(1, round(height * target_width / width))
+    return cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_AREA)
+
+
+def _draw_vis_label(image: np.ndarray, label: str) -> np.ndarray:
+    image = image.copy()
+    cv2.rectangle(image, (0, 0), (image.shape[1], 28), (0, 0, 0), thickness=-1)
+    cv2.putText(
+        image,
+        label,
+        (8, 19),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        thickness=1,
+        lineType=cv2.LINE_AA,
+    )
+    return image
+
+
+def build_camera_visualization(camera_obs: dict, panel_width: int) -> np.ndarray:
+    fisheye = _draw_vis_label(
+        _resize_vis_image(camera_obs["images"]["fisheye"], panel_width),
+        "fisheye / camera0_rgb",
+    )
+    realsense = _draw_vis_label(
+        _resize_vis_image(camera_obs["images"]["realsense_color"], panel_width),
+        "realsense color / camera1_rgb",
+    )
+
+    height = max(fisheye.shape[0], realsense.shape[0])
+    width = fisheye.shape[1] + realsense.shape[1]
+    vis = np.zeros((height, width, 3), dtype=np.uint8)
+    vis[: fisheye.shape[0], : fisheye.shape[1]] = fisheye
+    vis[: realsense.shape[0], fisheye.shape[1] :] = realsense
+    return vis
+
+
+def show_camera_visualization(camera_obs: dict, window_name: str, panel_width: int) -> bool:
+    vis = build_camera_visualization(camera_obs, panel_width=panel_width)
+    cv2.imshow(window_name, vis)
+    key = cv2.waitKey(1) & 0xFF
+    return key in {ord("q"), 27}
+
+
+def wait_with_camera_visualization(
+    robot: PikaRobot,
+    duration_sec: float,
+    fisheye_timeout: float,
+    window_name: str,
+    panel_width: int,
+    vis_fps: float,
+) -> bool:
+    deadline = time.time() + max(0.0, float(duration_sec))
+    period = 1.0 / max(1.0, float(vis_fps))
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False
+        if remaining < 0.02:
+            time.sleep(remaining)
+            return False
+        camera_obs = robot.get_all_camera_observations(fisheye_timeout=max(0.02, min(float(fisheye_timeout), remaining)))
+        if show_camera_visualization(camera_obs, window_name=window_name, panel_width=panel_width):
+            return True
+        remaining = deadline - time.time()
+        if remaining > 0:
+            time.sleep(min(period, remaining))
+
+
+def capture_raw_observation(
+    robot: PikaRobot,
+    shape_meta: dict,
+    fisheye_timeout: float,
+    return_camera_obs: bool = False,
+):
     camera_obs = robot.get_all_camera_observations(fisheye_timeout=fisheye_timeout)
     arm_pose = np.asarray(robot.get_current_arm_pose(), dtype=np.float32)
     arm_pose_mat = robot.arm_pose_to_matrix(arm_pose)
@@ -183,11 +395,19 @@ def capture_raw_observation(robot: PikaRobot, shape_meta: dict, fisheye_timeout:
             else:
                 raise ValueError(f"Unsupported rgb obs key: {key}")
             obs[key] = image_to_tensor(image, meta["shape"])
+        elif obs_type == "depth":
+            if key in {"camera1_depth", "front_depth", "realsense_depth"}:
+                depth = camera_obs["depth"]["realsense"]
+            else:
+                raise ValueError(f"Unsupported depth obs key: {key}")
+            obs[key] = depth_to_tensor(depth, meta)
         elif obs_type != "low_dim":
             raise ValueError(f"Unsupported obs type for {key}: {obs_type}")
     obs["_rm_tcp_pose"] = torch.from_numpy(arm_pose)
     obs["_rm_tcp_pose_mat"] = torch.from_numpy(arm_pose_mat.astype(np.float32))
     obs["_gripper_distance"] = torch.from_numpy(gripper_distance)
+    if return_camera_obs:
+        return obs, camera_obs
     return obs
 
 
@@ -212,7 +432,7 @@ def build_policy_obs_batch(
     obs_batch = {}
     for key, meta in shape_meta["obs"].items():
         obs_type = meta.get("type", "low_dim")
-        if obs_type == "rgb":
+        if obs_type in {"rgb", "depth"}:
             obs_batch[key] = torch.stack(list(history[key]), dim=0).unsqueeze(0).to(device)
         elif obs_type == "low_dim":
             if key in {"robot_eef_pos", "robot0_eef_pos"}:
@@ -421,8 +641,8 @@ def build_arg_parser():
     parser.add_argument("--num-inference-steps", type=int, default=None, help="Override policy diffusion inference steps")
     parser.add_argument("--execute", action="store_true", help="Actually execute arm/gripper actions. Default is dry-run.")
     parser.add_argument("--max-steps", type=int, default=100)
-    parser.add_argument("--control-hz", type=float, default=2.0)
-    parser.add_argument("--exec-action-steps", type=int, default=16, help="How many predicted actions to execute per policy call")
+    parser.add_argument("--control-hz", type=float, default=5.0)
+    parser.add_argument("--exec-action-steps", type=int, default=8, help="How many predicted actions to execute per policy call")
     parser.add_argument("--arm-ip", default=DEFAULT_ARM_IP)
     parser.add_argument("--arm-port", type=int, default=DEFAULT_ARM_PORT)
     parser.add_argument("--arm-speed", type=int, default=15)
@@ -467,10 +687,14 @@ def build_arg_parser():
     parser.add_argument("--camera-width", type=int, default=DEFAULT_CAMERA_WIDTH)
     parser.add_argument("--camera-height", type=int, default=DEFAULT_CAMERA_HEIGHT)
     parser.add_argument("--camera-fps", type=int, default=DEFAULT_CAMERA_FPS)
-    parser.add_argument("--fisheye-index", type=int, default=DEFAULT_FISHEYE_CAMERA_INDEX)
+    parser.add_argument("--fisheye-index", type=int, default=None, help=f"Fisheye OpenCV camera index. Auto-detect if omitted; legacy default is {DEFAULT_FISHEYE_CAMERA_INDEX}.")
     parser.add_argument("--realsense-serial", default=DEFAULT_REALSENSE_SERIAL_NUMBER)
     parser.add_argument("--camera-warmup-frames", type=int, default=10)
     parser.add_argument("--fisheye-timeout", type=float, default=5.0)
+    parser.add_argument("--visualize-cameras", action="store_true", help="Show live fisheye and RealSense color frames during inference.")
+    parser.add_argument("--camera-vis-panel-width", type=int, default=480, help="Display width for each camera panel.")
+    parser.add_argument("--camera-vis-fps", type=float, default=15.0, help="Camera visualization refresh rate while waiting between actions.")
+    parser.add_argument("--camera-vis-window", default="Pika real eval cameras")
     parser.add_argument("--pika-sdk-root", type=Path, default=DEFAULT_PIKA_SDK_ROOT)
     parser.add_argument("--max-translation", type=float, default=0.5, help="Per-step Pika local xyz clip in meters")
     parser.add_argument("--max-rotation", type=float, default=0.5, help="Per-step Pika local rotvec component clip in radians")
@@ -538,6 +762,15 @@ def main(argv=None):
     log_path = args.output_dir / f"real_eval_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
     history: dict[str, deque] = {}
 
+    if args.fisheye_index is None:
+        args.fisheye_index = detect_fisheye_camera_index(
+            width=args.camera_width,
+            height=args.camera_height,
+            fps=args.camera_fps,
+        )
+    else:
+        print(f"Using fisheye camera index {args.fisheye_index}")
+
     robot = PikaRobot(
         arm_ip=args.arm_ip,
         arm_port=args.arm_port,
@@ -575,10 +808,12 @@ def main(argv=None):
         print(f"Starting real eval in {mode} mode ({arm_mode} arm commands). Log: {log_path}")
 
         last_executed_target_pose = None
+        camera_window_created = False
         with log_path.open("w", encoding="utf-8") as f:
             for step_idx in range(args.max_steps):
                 loop_start = time.time()
                 tcp_wait = None
+                stop_requested = False
                 if args.execute and args.wait_before_obs and last_executed_target_pose is not None:
                     tcp_wait = wait_until_tcp_near_target(
                         robot,
@@ -595,7 +830,27 @@ def main(argv=None):
                         f"rot_err_deg={np.rad2deg(tcp_wait['rot_error_rad']):.2f} "
                         f"attempts={tcp_wait['attempts']}"
                     )
-                obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
+                if args.visualize_cameras:
+                    obs, camera_obs = capture_raw_observation(
+                        robot,
+                        shape_meta,
+                        args.fisheye_timeout,
+                        return_camera_obs=True,
+                    )
+                    if not camera_window_created:
+                        cv2.namedWindow(args.camera_vis_window, cv2.WINDOW_NORMAL)
+                        camera_window_created = True
+                    if show_camera_visualization(
+                        camera_obs,
+                        window_name=args.camera_vis_window,
+                        panel_width=args.camera_vis_panel_width,
+                    ):
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        stop_requested = True
+                else:
+                    obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
+                if stop_requested:
+                    break
                 append_obs(history, obs, n_obs_steps=n_obs_steps)
                 obs_batch = build_policy_obs_batch(
                     history,
@@ -666,7 +921,21 @@ def main(argv=None):
                     )
                     action_elapsed = time.time() - action_start
                     if action_idx < n_exec - 1 and action_elapsed < dt:
-                        time.sleep(dt - action_elapsed)
+                        sleep_sec = dt - action_elapsed
+                        if args.visualize_cameras:
+                            stop_requested = wait_with_camera_visualization(
+                                robot,
+                                duration_sec=sleep_sec,
+                                fisheye_timeout=args.fisheye_timeout,
+                                window_name=args.camera_vis_window,
+                                panel_width=args.camera_vis_panel_width,
+                                vis_fps=args.camera_vis_fps,
+                            )
+                            if stop_requested:
+                                print("Camera visualization exit requested; stopping eval loop.")
+                                break
+                        else:
+                            time.sleep(sleep_sec)
 
                 record = {
                     "step": step_idx,
@@ -682,9 +951,29 @@ def main(argv=None):
                 f.flush()
 
                 elapsed = time.time() - loop_start
-                if elapsed < dt:
-                    time.sleep(dt - elapsed)
+                if not stop_requested and elapsed < dt:
+                    sleep_sec = dt - elapsed
+                    if args.visualize_cameras:
+                        stop_requested = wait_with_camera_visualization(
+                            robot,
+                            duration_sec=sleep_sec,
+                            fisheye_timeout=args.fisheye_timeout,
+                            window_name=args.camera_vis_window,
+                            panel_width=args.camera_vis_panel_width,
+                            vis_fps=args.camera_vis_fps,
+                        )
+                        if stop_requested:
+                            print("Camera visualization exit requested; stopping eval loop.")
+                    else:
+                        time.sleep(sleep_sec)
+                if stop_requested:
+                    break
     finally:
+        if args.visualize_cameras:
+            try:
+                cv2.destroyWindow(args.camera_vis_window)
+            except cv2.error:
+                pass
         robot.close()
 
     return 0
