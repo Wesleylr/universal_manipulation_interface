@@ -129,15 +129,14 @@ def detect_fisheye_camera_index(width: int, height: int, fps: int):
 
 # RealMan -> Pika frame rotation after the gripper remount:
 #   Pika +x = RealMan TCP +z
-#   Pika +y = RealMan TCP -x
-#   Pika +z = RealMan TCP -y
-# Equivalently, RealMan +y = Pika -z.
+#   Pika +y = RealMan TCP -y
+#   Pika +z = RealMan TCP +x
 # Pika origin is offset 15 cm along RealMan TCP +z from the RealMan TCP origin.
 RM_TO_PIKA_ROT = np.array(
     [
         [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
         [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
     ],
     dtype=np.float32,
 )
