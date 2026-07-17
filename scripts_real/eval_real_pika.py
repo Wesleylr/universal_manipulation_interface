@@ -25,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(DIFFUSION_POLICY_ROOT) not in sys.path:
     sys.path.insert(0, str(DIFFUSION_POLICY_ROOT))
 
+from diffusion_policy.dataset.pika_pick_place_image_dataset import preprocess_pika_depth  # noqa: E402
 from diffusion_policy.workspace.base_workspace import BaseWorkspace  # noqa: E402
 from umi.real_world.pika_real_env import (  # noqa: E402
     DEFAULT_ARM_IP,
@@ -176,37 +177,17 @@ def image_to_tensor(image_bgr: np.ndarray, shape) -> torch.Tensor:
 
 
 def depth_to_tensor(depth_raw: np.ndarray, meta: dict) -> torch.Tensor:
-    channels, height, width = [int(x) for x in meta["shape"]]
     depth_scale = float(meta.get("depth_scale", 1.0e-4))
     depth_min_m = float(meta.get("depth_min_m", 0.03))
     depth_max_m = float(meta.get("depth_max_m", 1.5))
-    if depth_min_m >= depth_max_m:
-        raise ValueError(f"depth_min_m must be smaller than depth_max_m, got {depth_min_m} >= {depth_max_m}")
-
-    if depth_raw.ndim == 3:
-        depth_raw = depth_raw[..., 0]
-    raw = depth_raw.astype(np.float32)
-    depth_m = raw * np.float32(depth_scale)
-    valid = np.isfinite(depth_m) & (raw > 0) & (raw < 65535)
-    valid &= (depth_m >= depth_min_m) & (depth_m <= depth_max_m)
-
-    clipped = np.clip(depth_m, depth_min_m, depth_max_m)
-    clipped[~valid] = depth_max_m
-    depth_norm = (clipped - depth_min_m) / max(depth_max_m - depth_min_m, 1e-6)
-    valid_f = valid.astype(np.float32)
-
-    depth_norm = cv2.resize(depth_norm, (width, height), interpolation=cv2.INTER_AREA).astype(np.float32)
-    valid_f = cv2.resize(valid_f, (width, height), interpolation=cv2.INTER_NEAREST).astype(np.float32)
-
-    if channels == 1:
-        result = depth_norm[None]
-    elif channels == 2:
-        result = np.stack([depth_norm, valid_f], axis=0)
-    elif channels == 3:
-        result = np.stack([depth_norm, valid_f, depth_norm * valid_f], axis=0)
-    else:
-        raise ValueError(f"Unsupported depth obs channels: {channels}")
-    return torch.from_numpy(result.astype(np.float32))
+    result = preprocess_pika_depth(
+        depth_raw,
+        shape=meta["shape"],
+        depth_scale=depth_scale,
+        depth_min_m=depth_min_m,
+        depth_max_m=depth_max_m,
+    )
+    return torch.from_numpy(result)
 
 
 def build_frame_transform(rotation: np.ndarray, target_origin_in_source: np.ndarray | None = None) -> np.ndarray:
@@ -281,6 +262,33 @@ def model_action_to_pose7d(action: np.ndarray) -> np.ndarray:
     pose7d[:6] = relative_mat_to_delta_pose(pose10d_to_mat(action[:9]))
     pose7d[6] = action[9]
     return pose7d
+
+
+def select_executable_action_window(
+    action_pred: np.ndarray,
+    n_obs_steps: int,
+    n_action_steps: int,
+) -> tuple[np.ndarray, int]:
+    """Select future actions after the observation-aligned action prefix."""
+    action_pred = np.asarray(action_pred)
+    if action_pred.ndim != 2:
+        raise ValueError(f"Expected action prediction with shape [T, D], got {action_pred.shape}")
+    if n_obs_steps < 1:
+        raise ValueError(f"n_obs_steps must be positive, got {n_obs_steps}")
+    if n_action_steps < 1:
+        raise ValueError(f"n_action_steps must be positive, got {n_action_steps}")
+
+    # Dataset actions start at the first observation frame. Therefore the
+    # action aligned with the latest observation is at n_obs_steps - 1, and
+    # execution should start there. For n_obs_steps=2 this selects action[1:].
+    start = n_obs_steps - 1
+    if start >= len(action_pred):
+        raise ValueError(
+            f"Action prediction is too short for n_obs_steps={n_obs_steps}: "
+            f"prediction length is {len(action_pred)}"
+        )
+    end = min(start + n_action_steps, len(action_pred))
+    return action_pred[start:end], start
 
 
 def format_float_list(values: np.ndarray, precision: int = 5) -> str:
@@ -499,8 +507,15 @@ def append_obs(history: dict[str, deque], obs: dict, n_obs_steps: int):
         if key not in history:
             history[key] = deque(maxlen=n_obs_steps)
         history[key].append(value)
-        while len(history[key]) < n_obs_steps:
-            history[key].append(value.clone())
+
+
+def obs_history_length(history: dict[str, deque]) -> int:
+    if not history:
+        return 0
+    lengths = {len(values) for values in history.values()}
+    if len(lengths) != 1:
+        raise RuntimeError(f"Observation history keys have inconsistent lengths: {sorted(lengths)}")
+    return lengths.pop()
 
 
 def execute_target_pose(
@@ -511,6 +526,7 @@ def execute_target_pose(
     arm_blocking: bool,
     arm_command_mode: str,
 ):
+    robot.set_gripper_distance(float(gripper_distance_m))
     target_pose_list = target_pose.astype(float).tolist()
     if arm_command_mode == "movel":
         robot.move_arm_to_pose(target_pose_list, speed=arm_speed, block=arm_blocking)
@@ -520,7 +536,6 @@ def execute_target_pose(
             raise RuntimeError(f"rm_movep_follow failed with return code {result}")
     else:
         raise ValueError(f"Unsupported arm command mode: {arm_command_mode}")
-    robot.set_gripper_distance(float(gripper_distance_m))
 
 
 def tcp_pose_error(robot: PikaRobot, current_pose: np.ndarray, target_pose: np.ndarray) -> tuple[float, float]:
@@ -642,7 +657,12 @@ def build_arg_parser():
     parser.add_argument("--execute", action="store_true", help="Actually execute arm/gripper actions. Default is dry-run.")
     parser.add_argument("--max-steps", type=int, default=100)
     parser.add_argument("--control-hz", type=float, default=5.0)
-    parser.add_argument("--exec-action-steps", type=int, default=8, help="How many predicted actions to execute per policy call")
+    parser.add_argument(
+        "--exec-action-steps",
+        type=int,
+        default=8,
+        help="How many future actions to execute per policy call after skipping the observation-aligned prefix",
+    )
     parser.add_argument("--arm-ip", default=DEFAULT_ARM_IP)
     parser.add_argument("--arm-port", type=int, default=DEFAULT_ARM_PORT)
     parser.add_argument("--arm-speed", type=int, default=15)
@@ -661,14 +681,14 @@ def build_arg_parser():
         "--wait-before-obs",
         dest="wait_before_obs",
         action="store_true",
-        default=True,
-        help="Before each new observation, wait until TCP is near the previous executed target.",
+        default=False,
+        help="After each 5 Hz action tick, wait until TCP is near the target before adding the next observation.",
     )
     parser.add_argument(
         "--no-wait-before-obs",
         dest="wait_before_obs",
         action="store_false",
-        help="Disable waiting for TCP to approach the previous target before sampling the next observation.",
+        help="Do not add an extra TCP wait after each 5 Hz action tick (default).",
     )
     parser.add_argument("--tcp-pos-tol", type=float, default=0.005, help="TCP wait position tolerance in meters.")
     parser.add_argument("--tcp-rot-tol", type=float, default=0.0872665, help="TCP wait rotation tolerance in radians.")
@@ -807,51 +827,67 @@ def main(argv=None):
             print("WARNING: --arm-blocking is ignored when --arm-command-mode=follow")
         print(f"Starting real eval in {mode} mode ({arm_mode} arm commands). Log: {log_path}")
 
-        last_executed_target_pose = None
         camera_window_created = False
+
+        def capture_history_observation() -> bool:
+            nonlocal camera_window_created
+            if args.visualize_cameras:
+                obs, camera_obs = capture_raw_observation(
+                    robot,
+                    shape_meta,
+                    args.fisheye_timeout,
+                    return_camera_obs=True,
+                )
+                if not camera_window_created:
+                    cv2.namedWindow(args.camera_vis_window, cv2.WINDOW_NORMAL)
+                    camera_window_created = True
+                stop = show_camera_visualization(
+                    camera_obs,
+                    window_name=args.camera_vis_window,
+                    panel_width=args.camera_vis_panel_width,
+                )
+            else:
+                obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
+                stop = False
+            append_obs(history, obs, n_obs_steps=n_obs_steps)
+            return stop
+
+        def wait_until_control_deadline(deadline: float) -> bool:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            if args.visualize_cameras:
+                return wait_with_camera_visualization(
+                    robot,
+                    duration_sec=remaining,
+                    fisheye_timeout=args.fisheye_timeout,
+                    window_name=args.camera_vis_window,
+                    panel_width=args.camera_vis_panel_width,
+                    vis_fps=args.camera_vis_fps,
+                )
+            time.sleep(remaining)
+            return False
+
+        print(f"Filling observation history with {n_obs_steps} real samples at {args.control_hz:.3f} Hz")
+        history_deadline = time.time()
+        for history_idx in range(n_obs_steps):
+            if capture_history_observation():
+                print("Camera visualization exit requested while filling observation history.")
+                return 0
+            if history_idx < n_obs_steps - 1:
+                history_deadline += dt
+                if wait_until_control_deadline(history_deadline):
+                    print("Camera visualization exit requested while filling observation history.")
+                    return 0
+        if obs_history_length(history) != n_obs_steps:
+            raise RuntimeError(
+                f"Failed to fill observation history: expected {n_obs_steps}, "
+                f"got {obs_history_length(history)}"
+            )
+
         with log_path.open("w", encoding="utf-8") as f:
             for step_idx in range(args.max_steps):
-                loop_start = time.time()
-                tcp_wait = None
                 stop_requested = False
-                if args.execute and args.wait_before_obs and last_executed_target_pose is not None:
-                    tcp_wait = wait_until_tcp_near_target(
-                        robot,
-                        last_executed_target_pose,
-                        pos_tol_m=args.tcp_pos_tol,
-                        rot_tol_rad=args.tcp_rot_tol,
-                        timeout_sec=args.tcp_wait_timeout_sec,
-                        poll_sec=args.tcp_wait_poll_sec,
-                        arm_command_mode=args.arm_command_mode,
-                    )
-                    print(
-                        f"[tcp-wait] step={step_idx} reached={tcp_wait['reached']} "
-                        f"pos_err_mm={tcp_wait['pos_error_m'] * 1000.0:.2f} "
-                        f"rot_err_deg={np.rad2deg(tcp_wait['rot_error_rad']):.2f} "
-                        f"attempts={tcp_wait['attempts']}"
-                    )
-                if args.visualize_cameras:
-                    obs, camera_obs = capture_raw_observation(
-                        robot,
-                        shape_meta,
-                        args.fisheye_timeout,
-                        return_camera_obs=True,
-                    )
-                    if not camera_window_created:
-                        cv2.namedWindow(args.camera_vis_window, cv2.WINDOW_NORMAL)
-                        camera_window_created = True
-                    if show_camera_visualization(
-                        camera_obs,
-                        window_name=args.camera_vis_window,
-                        panel_width=args.camera_vis_panel_width,
-                    ):
-                        print("Camera visualization exit requested; stopping eval loop.")
-                        stop_requested = True
-                else:
-                    obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
-                if stop_requested:
-                    break
-                append_obs(history, obs, n_obs_steps=n_obs_steps)
                 obs_batch = build_policy_obs_batch(
                     history,
                     shape_meta,
@@ -862,24 +898,28 @@ def main(argv=None):
 
                 with torch.no_grad():
                     result = policy.predict_action(obs_batch)
-                action_seq = result["action"][0].detach().cpu().numpy()
-                n_exec = min(args.exec_action_steps, len(action_seq))
+                full_action_seq = result.get("action_pred", result["action"])[0].detach().cpu().numpy()
+                action_seq, model_action_start_idx = select_executable_action_window(
+                    full_action_seq,
+                    n_obs_steps=n_obs_steps,
+                    n_action_steps=args.exec_action_steps,
+                )
+                n_exec = len(action_seq)
                 base_rm_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
-                dry_run_pose = base_rm_pose.copy()
 
                 executed = []
+                action_deadline = time.time()
                 for action_idx in range(n_exec):
-                    action_start = time.time()
                     raw_action = action_seq[action_idx]
+                    model_action_idx = model_action_start_idx + action_idx
                     model_pose7d = model_action_to_pose7d(raw_action)
                     print(
-                        f"step={step_idx} action_idx={action_idx} "
+                        f"step={step_idx} action_idx={action_idx} model_action_idx={model_action_idx} "
                         f"model_output_xyz_rotvec_gripper={format_float_list(model_pose7d)}"
                     )
-                    action_base_pose = base_rm_pose if args.execute else dry_run_pose
                     target_pose, gripper_distance, action_debug = relative_action_to_target_pose(
                         raw_action,
-                        action_base_pose,
+                        base_rm_pose,
                         robot=robot,
                         max_translation=args.max_translation,
                         max_rotation=args.max_rotation,
@@ -906,36 +946,49 @@ def main(argv=None):
                             arm_blocking=args.arm_blocking,
                             arm_command_mode=args.arm_command_mode,
                         )
-                        last_executed_target_pose = target_pose.copy()
-                    else:
-                        dry_run_pose = target_pose
-                    executed.append(
-                        {
-                            "raw_action": raw_action.tolist(),
-                            "target_pose": target_pose.tolist(),
-                            "pika_delta_pose": action_debug["pika_delta_pose"].tolist(),
-                            "clipped_pika_delta_pose": action_debug["clipped_pika_delta_pose"].tolist(),
-                            "rm_delta_pose": action_debug["rm_delta_pose"].tolist(),
-                            "gripper": clipped_gripper,
-                        }
-                    )
-                    action_elapsed = time.time() - action_start
-                    if action_idx < n_exec - 1 and action_elapsed < dt:
-                        sleep_sec = dt - action_elapsed
-                        if args.visualize_cameras:
-                            stop_requested = wait_with_camera_visualization(
-                                robot,
-                                duration_sec=sleep_sec,
-                                fisheye_timeout=args.fisheye_timeout,
-                                window_name=args.camera_vis_window,
-                                panel_width=args.camera_vis_panel_width,
-                                vis_fps=args.camera_vis_fps,
-                            )
-                            if stop_requested:
-                                print("Camera visualization exit requested; stopping eval loop.")
-                                break
-                        else:
-                            time.sleep(sleep_sec)
+                    action_record = {
+                        "model_action_idx": model_action_idx,
+                        "raw_action": raw_action.tolist(),
+                        "target_pose": target_pose.tolist(),
+                        "pika_delta_pose": action_debug["pika_delta_pose"].tolist(),
+                        "clipped_pika_delta_pose": action_debug["clipped_pika_delta_pose"].tolist(),
+                        "rm_delta_pose": action_debug["rm_delta_pose"].tolist(),
+                        "gripper": clipped_gripper,
+                    }
+
+                    action_deadline += dt
+                    if wait_until_control_deadline(action_deadline):
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        stop_requested = True
+                        executed.append(action_record)
+                        break
+
+                    if args.execute and args.wait_before_obs:
+                        tcp_wait = wait_until_tcp_near_target(
+                            robot,
+                            target_pose,
+                            pos_tol_m=args.tcp_pos_tol,
+                            rot_tol_rad=args.tcp_rot_tol,
+                            timeout_sec=args.tcp_wait_timeout_sec,
+                            poll_sec=args.tcp_wait_poll_sec,
+                            arm_command_mode=args.arm_command_mode,
+                        )
+                        action_record["tcp_wait"] = tcp_wait
+                        print(
+                            f"[tcp-wait] step={step_idx} action_idx={action_idx} "
+                            f"reached={tcp_wait['reached']} "
+                            f"pos_err_mm={tcp_wait['pos_error_m'] * 1000.0:.2f} "
+                            f"rot_err_deg={np.rad2deg(tcp_wait['rot_error_rad']):.2f} "
+                            f"attempts={tcp_wait['attempts']}"
+                        )
+
+                    if capture_history_observation():
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        stop_requested = True
+                    action_record["history_length"] = obs_history_length(history)
+                    executed.append(action_record)
+                    if stop_requested:
+                        break
 
                 record = {
                     "step": step_idx,
@@ -944,28 +997,11 @@ def main(argv=None):
                     "arm_blocking": bool(args.arm_blocking),
                     "arm_command_mode": args.arm_command_mode,
                     "wait_before_obs": bool(args.wait_before_obs),
-                    "tcp_wait": tcp_wait,
                     "actions": executed,
                 }
                 f.write(json.dumps(record) + "\n")
                 f.flush()
 
-                elapsed = time.time() - loop_start
-                if not stop_requested and elapsed < dt:
-                    sleep_sec = dt - elapsed
-                    if args.visualize_cameras:
-                        stop_requested = wait_with_camera_visualization(
-                            robot,
-                            duration_sec=sleep_sec,
-                            fisheye_timeout=args.fisheye_timeout,
-                            window_name=args.camera_vis_window,
-                            panel_width=args.camera_vis_panel_width,
-                            vis_fps=args.camera_vis_fps,
-                        )
-                        if stop_requested:
-                            print("Camera visualization exit requested; stopping eval loop.")
-                    else:
-                        time.sleep(sleep_sec)
                 if stop_requested:
                     break
     finally:

@@ -135,6 +135,45 @@ def _resize_masked_depth(
     return resized_depth, np.clip(valid_weight, 0.0, 1.0)
 
 
+def preprocess_pika_depth(
+    depth_raw: np.ndarray,
+    shape: Sequence[int],
+    depth_scale: float,
+    depth_min_m: float,
+    depth_max_m: float,
+) -> np.ndarray:
+    channels, height, width = [int(value) for value in shape]
+    if depth_min_m >= depth_max_m:
+        raise ValueError(f"depth_min_m must be smaller than depth_max_m, got {depth_min_m} >= {depth_max_m}")
+
+    depth_raw = np.asarray(depth_raw)
+    if depth_raw.ndim == 3:
+        depth_raw = depth_raw[..., 0]
+    raw = depth_raw.astype(np.float32)
+    depth_m = raw * np.float32(depth_scale)
+    valid = np.isfinite(depth_m) & (raw > 0) & (raw < 65535)
+    valid &= (depth_m >= depth_min_m) & (depth_m <= depth_max_m)
+
+    clipped = np.clip(depth_m, depth_min_m, depth_max_m)
+    clipped[~valid] = depth_max_m
+    depth_norm = (clipped - depth_min_m) / max(depth_max_m - depth_min_m, 1e-6)
+    depth_norm, valid_weight = _resize_masked_depth(
+        depth_norm,
+        valid.astype(np.float32),
+        output_size=(width, height),
+    )
+
+    if channels == 1:
+        result = depth_norm[None]
+    elif channels == 2:
+        result = np.stack([depth_norm, valid_weight], axis=0)
+    elif channels == 3:
+        result = np.stack([depth_norm, valid_weight, depth_norm * valid_weight], axis=0)
+    else:
+        raise ValueError(f"Unsupported depth shape {shape}; expected 1, 2, or 3 channels")
+    return result.astype(np.float32)
+
+
 class PikaPickPlaceImageDataset(BaseImageDataset):
     """Dataset for the local Pika/Realman pick-place recording layout.
 
@@ -641,31 +680,10 @@ class PikaPickPlaceImageDataset(BaseImageDataset):
         depth = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if depth is None:
             raise RuntimeError(f"Failed to read depth image: {path}")
-        if depth.ndim == 3:
-            depth = depth[..., 0]
-        depth_raw = depth.astype(np.float32)
-        depth_m = depth_raw * np.float32(self.depth_scale)
-        valid = np.isfinite(depth_m) & (depth_raw > 0) & (depth_raw < 65535)
-        valid &= (depth_m >= self.depth_min_m) & (depth_m <= self.depth_max_m)
-
-        clipped = np.clip(depth_m, self.depth_min_m, self.depth_max_m)
-        clipped[~valid] = self.depth_max_m
-        depth_norm = (clipped - self.depth_min_m) / max(self.depth_max_m - self.depth_min_m, 1e-6)
-        valid_f = valid.astype(np.float32)
-
-        depth_norm, valid_f = _resize_masked_depth(
-            depth_norm,
-            valid_f,
-            output_size=(self.image_width, self.image_height),
+        return preprocess_pika_depth(
+            depth,
+            shape=shape,
+            depth_scale=self.depth_scale,
+            depth_min_m=self.depth_min_m,
+            depth_max_m=self.depth_max_m,
         )
-
-        channels = int(shape[0])
-        if channels == 1:
-            result = depth_norm[None]
-        elif channels == 2:
-            result = np.stack([depth_norm, valid_f], axis=0)
-        elif channels == 3:
-            result = np.stack([depth_norm, valid_f, depth_norm * valid_f], axis=0)
-        else:
-            raise ValueError(f"Unsupported depth shape {shape}; expected 1, 2, or 3 channels")
-        return result.astype(np.float32)
