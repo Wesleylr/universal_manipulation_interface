@@ -396,6 +396,28 @@ def select_executable_action_window(
     return action_pred[start:end], start
 
 
+def select_gripper_command(
+    action_seq: np.ndarray,
+    action_idx: int,
+    advance_steps: int,
+) -> tuple[float, int]:
+    """Select a gripper command from a future executable action frame.
+
+    The final available action is reused when the requested look-ahead extends
+    beyond the policy action window.
+    """
+    action_seq = np.asarray(action_seq)
+    if action_seq.ndim != 2 or action_seq.shape[-1] != 10:
+        raise ValueError(f"Expected executable actions with shape [T, 10], got {action_seq.shape}")
+    if not 0 <= action_idx < len(action_seq):
+        raise IndexError(f"action_idx {action_idx} is outside executable action window of length {len(action_seq)}")
+    if advance_steps < 0:
+        raise ValueError(f"advance_steps must be non-negative, got {advance_steps}")
+
+    gripper_action_idx = min(action_idx + advance_steps, len(action_seq) - 1)
+    return float(action_seq[gripper_action_idx, 9]), gripper_action_idx
+
+
 def format_float_list(values: np.ndarray, precision: int = 5) -> str:
     return "[" + ", ".join(f"{float(value):.{precision}f}" for value in values) + "]"
 
@@ -796,6 +818,15 @@ def build_arg_parser():
         default=8,
         help="How many future actions to execute per policy call after skipping the observation-aligned prefix",
     )
+    parser.add_argument(
+        "--gripper-advance-steps",
+        type=int,
+        default=0,
+        help=(
+            "Use the gripper target from this many future executable action frames. "
+            "0 preserves synchronized arm/gripper commands; the final target is reused at the window end."
+        ),
+    )
     parser.add_argument("--arm-ip", default=DEFAULT_ARM_IP)
     parser.add_argument("--arm-port", type=int, default=DEFAULT_ARM_PORT)
     parser.add_argument("--arm-speed", type=int, default=15)
@@ -859,6 +890,8 @@ def build_arg_parser():
 def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.gripper_advance_steps < 0:
+        parser.error("--gripper-advance-steps must be non-negative")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     rm_to_pika_transform = build_rm_to_pika_transform()
     pika_to_rm_transform = build_pika_to_rm_transform()
@@ -1099,12 +1132,20 @@ def main(argv=None):
                         break
                     raw_action = action_seq[action_idx]
                     model_action_idx = model_action_start_idx + action_idx
+                    gripper_distance, gripper_action_idx = select_gripper_command(
+                        action_seq,
+                        action_idx=action_idx,
+                        advance_steps=args.gripper_advance_steps,
+                    )
+                    gripper_model_action_idx = model_action_start_idx + gripper_action_idx
                     model_pose7d = model_action_to_pose7d(raw_action)
                     print(
                         f"step={step_idx} action_idx={action_idx} model_action_idx={model_action_idx} "
-                        f"model_output_xyz_rotvec_gripper={format_float_list(model_pose7d)}"
+                        f"model_output_xyz_rotvec_gripper={format_float_list(model_pose7d)} "
+                        f"gripper_source_model_action_idx={gripper_model_action_idx} "
+                        f"gripper_command={gripper_distance:.5f}"
                     )
-                    target_pose, gripper_distance, action_debug = relative_action_to_target_pose(
+                    target_pose, _, action_debug = relative_action_to_target_pose(
                         raw_action,
                         base_rm_pose,
                         robot=robot,
@@ -1148,6 +1189,9 @@ def main(argv=None):
                         "pika_delta_pose": action_debug["pika_delta_pose"].tolist(),
                         "clipped_pika_delta_pose": action_debug["clipped_pika_delta_pose"].tolist(),
                         "rm_delta_pose": action_debug["rm_delta_pose"].tolist(),
+                        "gripper_source_model_action_idx": gripper_model_action_idx,
+                        "gripper_advance_steps": args.gripper_advance_steps,
+                        "gripper_raw": gripper_distance,
                         "gripper": clipped_gripper,
                     }
 
