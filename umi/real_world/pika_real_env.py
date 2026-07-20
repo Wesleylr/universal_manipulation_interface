@@ -31,7 +31,7 @@ DEFAULT_CAMERA_OUTPUT_DIR = Path("gripper_camera_output")
 DEFAULT_PIKA_SDK_ROOT = Path("/home/ubuntu/Documents/CodeField/zehao/pika_sdk")
 
 GRIPPER_OFFSET_MID_MM = 2.0
-GRIPPER_OFFSET_LOW_MM = 10.0
+GRIPPER_OFFSET_LOW_MM = 6.0
 
 
 def _matrix_to_numpy(matrix):

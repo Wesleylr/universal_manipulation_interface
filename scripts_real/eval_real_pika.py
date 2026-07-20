@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import select
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -45,6 +47,110 @@ OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 
 DEFAULT_START_TCP_POSE = [0.269801, 0.073681, 0.350999, -2.747, 0.58, -2.567]
+
+
+class InferencePauseController:
+    """Handle q/r pause controls from a terminal or an OpenCV window."""
+
+    def __init__(self):
+        self._paused = threading.Event()
+        self._reader_stop = threading.Event()
+        self._reader_thread = None
+        self._stdin_fd = None
+        self._stdin_attrs = None
+
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    def handle_key(self, key: int | str | None) -> bool:
+        """Process one key and return whether it changed the pause state."""
+        if isinstance(key, int):
+            if key < 0 or key > 255:
+                return False
+            key = chr(key)
+        if not isinstance(key, str) or not key:
+            return False
+
+        key = key.lower()
+        if key == "q" and not self._paused.is_set():
+            self._paused.set()
+            print("Inference paused. Press r to resume.", flush=True)
+            return True
+        if key == "r" and self._paused.is_set():
+            self._paused.clear()
+            print("Inference resumed.", flush=True)
+            return True
+        return False
+
+    def start_terminal_listener(self):
+        """Listen for q/r without requiring Enter when stdin is a terminal."""
+        if not sys.stdin.isatty():
+            print("Terminal q/r controls unavailable because stdin is not a TTY.")
+            return
+
+        try:
+            import termios
+            import tty
+
+            self._stdin_fd = sys.stdin.fileno()
+            self._stdin_attrs = termios.tcgetattr(self._stdin_fd)
+            tty.setcbreak(self._stdin_fd)
+        except (OSError, ValueError) as exc:
+            print(f"Terminal q/r controls unavailable: {exc}")
+            self._stdin_fd = None
+            self._stdin_attrs = None
+            return
+
+        self._reader_thread = threading.Thread(
+            target=self._read_terminal_keys,
+            name="pika-eval-keyboard",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        print("Keyboard controls: q pauses inference; r resumes inference.")
+
+    def _read_terminal_keys(self):
+        while not self._reader_stop.is_set():
+            try:
+                readable, _, _ = select.select([sys.stdin], [], [], 0.1)
+            except (OSError, ValueError):
+                return
+            if not readable:
+                continue
+            try:
+                key = sys.stdin.read(1)
+            except (OSError, ValueError):
+                return
+            if not key:
+                return
+            self.handle_key(key)
+
+    def wait_until_resumed(self, event_pump=None) -> tuple[float, bool]:
+        """Wait while paused and return (paused_seconds, stop_requested)."""
+        if not self._paused.is_set():
+            return 0.0, False
+
+        started_at = time.monotonic()
+        while self._paused.is_set():
+            if event_pump is not None:
+                if event_pump():
+                    return time.monotonic() - started_at, True
+            else:
+                time.sleep(0.05)
+        return time.monotonic() - started_at, False
+
+    def close(self):
+        self._reader_stop.set()
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=0.2)
+        if self._stdin_fd is not None and self._stdin_attrs is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, self._stdin_attrs)
+            except (OSError, ValueError):
+                pass
 
 
 def _video_index_from_path(path: Path):
@@ -348,11 +454,18 @@ def build_camera_visualization(camera_obs: dict, panel_width: int) -> np.ndarray
     return vis
 
 
-def show_camera_visualization(camera_obs: dict, window_name: str, panel_width: int) -> bool:
+def show_camera_visualization(
+    camera_obs: dict,
+    window_name: str,
+    panel_width: int,
+    pause_controller: InferencePauseController | None = None,
+) -> bool:
     vis = build_camera_visualization(camera_obs, panel_width=panel_width)
     cv2.imshow(window_name, vis)
     key = cv2.waitKey(1) & 0xFF
-    return key in {ord("q"), 27}
+    if pause_controller is not None:
+        pause_controller.handle_key(key)
+    return key == 27
 
 
 def wait_with_camera_visualization(
@@ -362,20 +475,41 @@ def wait_with_camera_visualization(
     window_name: str,
     panel_width: int,
     vis_fps: float,
-) -> bool:
-    deadline = time.time() + max(0.0, float(duration_sec))
+    pause_controller: InferencePauseController | None = None,
+) -> tuple[bool, float]:
+    deadline = time.monotonic() + max(0.0, float(duration_sec))
     period = 1.0 / max(1.0, float(vis_fps))
+    paused_seconds = 0.0
+
+    def pump_camera_events() -> bool:
+        key = cv2.waitKey(50) & 0xFF
+        if pause_controller is not None:
+            pause_controller.handle_key(key)
+        return key == 27
+
     while True:
-        remaining = deadline - time.time()
+        if pause_controller is not None:
+            paused_for, stop_requested = pause_controller.wait_until_resumed(pump_camera_events)
+            paused_seconds += paused_for
+            deadline += paused_for
+            if stop_requested:
+                return True, paused_seconds
+
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return False, paused_seconds
         if remaining < 0.02:
             time.sleep(remaining)
-            return False
+            return False, paused_seconds
         camera_obs = robot.get_all_camera_observations(fisheye_timeout=max(0.02, min(float(fisheye_timeout), remaining)))
-        if show_camera_visualization(camera_obs, window_name=window_name, panel_width=panel_width):
-            return True
-        remaining = deadline - time.time()
+        if show_camera_visualization(
+            camera_obs,
+            window_name=window_name,
+            panel_width=panel_width,
+            pause_controller=pause_controller,
+        ):
+            return True, paused_seconds
+        remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(period, remaining))
 
@@ -802,6 +936,7 @@ def main(argv=None):
         pika_sdk_root=args.pika_sdk_root,
         arm_speed=args.arm_speed,
     )
+    pause_controller = InferencePauseController()
 
     try:
         robot.start(
@@ -812,6 +947,7 @@ def main(argv=None):
             camera_warmup_frames=args.camera_warmup_frames,
             fisheye_timeout=args.fisheye_timeout,
         )
+        pause_controller.start_terminal_listener()
         if args.execute and args.move_to_start:
             print(f"Move to start TCP pose before eval: {args.start_tcp_pose}")
             robot.move_arm_to_pose(args.start_tcp_pose, speed=args.arm_speed, block=True)
@@ -828,54 +964,97 @@ def main(argv=None):
 
         camera_window_created = False
 
-        def capture_history_observation() -> bool:
-            nonlocal camera_window_created
-            if args.visualize_cameras:
-                obs, camera_obs = capture_raw_observation(
-                    robot,
-                    shape_meta,
-                    args.fisheye_timeout,
-                    return_camera_obs=True,
-                )
-                if not camera_window_created:
-                    cv2.namedWindow(args.camera_vis_window, cv2.WINDOW_NORMAL)
-                    camera_window_created = True
-                stop = show_camera_visualization(
-                    camera_obs,
-                    window_name=args.camera_vis_window,
-                    panel_width=args.camera_vis_panel_width,
-                )
-            else:
-                obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
-                stop = False
-            append_obs(history, obs, n_obs_steps=n_obs_steps)
-            return stop
-
-        def wait_until_control_deadline(deadline: float) -> bool:
-            remaining = deadline - time.time()
-            if remaining <= 0:
+        def pump_camera_events() -> bool:
+            if not camera_window_created:
+                time.sleep(0.05)
                 return False
-            if args.visualize_cameras:
-                return wait_with_camera_visualization(
-                    robot,
-                    duration_sec=remaining,
-                    fisheye_timeout=args.fisheye_timeout,
-                    window_name=args.camera_vis_window,
-                    panel_width=args.camera_vis_panel_width,
-                    vis_fps=args.camera_vis_fps,
-                )
-            time.sleep(remaining)
-            return False
+            key = cv2.waitKey(50) & 0xFF
+            pause_controller.handle_key(key)
+            return key == 27
+
+        def wait_if_paused() -> tuple[float, bool]:
+            return pause_controller.wait_until_resumed(
+                pump_camera_events if args.visualize_cameras else None
+            )
+
+        def capture_history_observation() -> tuple[bool, float]:
+            nonlocal camera_window_created
+            paused_seconds = 0.0
+            while True:
+                paused_for, stop = wait_if_paused()
+                paused_seconds += paused_for
+                if stop:
+                    return True, paused_seconds
+
+                if args.visualize_cameras:
+                    obs, camera_obs = capture_raw_observation(
+                        robot,
+                        shape_meta,
+                        args.fisheye_timeout,
+                        return_camera_obs=True,
+                    )
+                    if not camera_window_created:
+                        cv2.namedWindow(args.camera_vis_window, cv2.WINDOW_NORMAL)
+                        camera_window_created = True
+                    stop = show_camera_visualization(
+                        camera_obs,
+                        window_name=args.camera_vis_window,
+                        panel_width=args.camera_vis_panel_width,
+                        pause_controller=pause_controller,
+                    )
+                else:
+                    obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
+                    stop = False
+                if stop:
+                    return True, paused_seconds
+
+                paused_for, stop = wait_if_paused()
+                paused_seconds += paused_for
+                if stop:
+                    return True, paused_seconds
+                # A pause that began while the observation was being captured means
+                # the frame is stale after resume, so capture a fresh one instead.
+                if paused_for > 0.0 or pause_controller.paused:
+                    continue
+                append_obs(history, obs, n_obs_steps=n_obs_steps)
+                return False, paused_seconds
+
+        def wait_until_control_deadline(deadline: float) -> tuple[bool, float]:
+            while True:
+                paused_for, stop = wait_if_paused()
+                deadline += paused_for
+                if stop:
+                    return True, deadline
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, deadline
+                if args.visualize_cameras:
+                    stop, paused_for = wait_with_camera_visualization(
+                        robot,
+                        duration_sec=remaining,
+                        fisheye_timeout=args.fisheye_timeout,
+                        window_name=args.camera_vis_window,
+                        panel_width=args.camera_vis_panel_width,
+                        vis_fps=args.camera_vis_fps,
+                        pause_controller=pause_controller,
+                    )
+                    return stop, deadline + paused_for
+                # Poll at 20 Hz so a terminal q press takes effect promptly.
+                time.sleep(min(0.05, remaining))
 
         print(f"Filling observation history with {n_obs_steps} real samples at {args.control_hz:.3f} Hz")
-        history_deadline = time.time()
+        history_deadline = time.monotonic()
         for history_idx in range(n_obs_steps):
-            if capture_history_observation():
+            stop_requested, paused_for = capture_history_observation()
+            history_deadline += paused_for
+            if stop_requested:
                 print("Camera visualization exit requested while filling observation history.")
                 return 0
             if history_idx < n_obs_steps - 1:
                 history_deadline += dt
-                if wait_until_control_deadline(history_deadline):
+                stop_requested, history_deadline = wait_until_control_deadline(history_deadline)
+                if stop_requested:
                     print("Camera visualization exit requested while filling observation history.")
                     return 0
         if obs_history_length(history) != n_obs_steps:
@@ -887,6 +1066,10 @@ def main(argv=None):
         with log_path.open("w", encoding="utf-8") as f:
             for step_idx in range(args.max_steps):
                 stop_requested = False
+                _, stop_requested = wait_if_paused()
+                if stop_requested:
+                    print("Camera visualization exit requested; stopping eval loop.")
+                    break
                 obs_batch = build_policy_obs_batch(
                     history,
                     shape_meta,
@@ -907,8 +1090,13 @@ def main(argv=None):
                 base_rm_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
 
                 executed = []
-                action_deadline = time.time()
+                action_deadline = time.monotonic()
                 for action_idx in range(n_exec):
+                    paused_for, stop_requested = wait_if_paused()
+                    action_deadline += paused_for
+                    if stop_requested:
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        break
                     raw_action = action_seq[action_idx]
                     model_action_idx = model_action_start_idx + action_idx
                     model_pose7d = model_action_to_pose7d(raw_action)
@@ -935,7 +1123,15 @@ def main(argv=None):
                         print(
                             f"WARNING: step={step_idx} action_idx={action_idx} "
                             f"gripper clipped from {gripper_distance:.4f} to {clipped_gripper:.4f}"
-                    )
+                        )
+
+                    # Do not issue an arm/gripper command if q was pressed while
+                    # the target was being prepared.
+                    paused_for, stop_requested = wait_if_paused()
+                    action_deadline += paused_for
+                    if stop_requested:
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        break
                     if args.execute:
                         execute_target_pose(
                             robot,
@@ -956,7 +1152,8 @@ def main(argv=None):
                     }
 
                     action_deadline += dt
-                    if wait_until_control_deadline(action_deadline):
+                    stop_requested, action_deadline = wait_until_control_deadline(action_deadline)
+                    if stop_requested:
                         print("Camera visualization exit requested; stopping eval loop.")
                         stop_requested = True
                         executed.append(action_record)
@@ -981,9 +1178,10 @@ def main(argv=None):
                             f"attempts={tcp_wait['attempts']}"
                         )
 
-                    if capture_history_observation():
+                    stop_requested, paused_for = capture_history_observation()
+                    action_deadline += paused_for
+                    if stop_requested:
                         print("Camera visualization exit requested; stopping eval loop.")
-                        stop_requested = True
                     action_record["history_length"] = obs_history_length(history)
                     executed.append(action_record)
                     if stop_requested:
@@ -1004,6 +1202,7 @@ def main(argv=None):
                 if stop_requested:
                     break
     finally:
+        pause_controller.close()
         if args.visualize_cameras:
             try:
                 cv2.destroyWindow(args.camera_vis_window)
