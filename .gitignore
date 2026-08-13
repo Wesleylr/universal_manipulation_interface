@@ -175,3 +175,6 @@ cython_debug/
 # Local robot evaluation outputs
 pika_real_eval_output/
 scripts_real/pika_real_eval_output/
+
+.agents
+.codex

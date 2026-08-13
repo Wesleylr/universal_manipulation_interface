@@ -272,6 +272,22 @@ class PikaRobot:
             print(result)
         return result
 
+    def stream_arm_to_pose(self, target_pose, verbose=True):
+        """Stream a Cartesian target with RealMan's CAN-FD follow API."""
+        target_pose = self._normalize_pose(target_pose)
+        arm = self._require_arm()
+        if verbose:
+            print(f"CAN-FD target arm pose: {target_pose}")
+        result = arm.rm_movep_canfd(
+            target_pose,
+            follow=True,
+            trajectory_mode=0,
+            radio=0,
+        )
+        if verbose:
+            print(result)
+        return result
+
     def disconnect_arm(self):
         if self._arm is None:
             return
