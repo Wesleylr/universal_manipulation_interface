@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Callable
 
 import numpy as np
 import scipy.spatial.transform as st
@@ -18,9 +19,14 @@ def execute_target_pose(
     target_pose: np.ndarray,
     gripper_distance_m: float,
     target_time: float,
+    should_stop: Callable[[], bool] | None = None,
 ) -> TrajectoryExecution:
     robot.set_gripper_distance(float(gripper_distance_m))
-    return trajectory_executor.execute_waypoint(target_pose, target_time=target_time)
+    return trajectory_executor.execute_waypoint(
+        target_pose,
+        target_time=target_time,
+        should_stop=should_stop,
+    )
 
 
 def tcp_pose_error(robot: PikaRobot, current_pose: np.ndarray, target_pose: np.ndarray) -> tuple[float, float]:
@@ -42,6 +48,7 @@ def wait_until_tcp_near_target(
     rot_tol_rad: float,
     timeout_sec: float,
     poll_sec: float,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict:
     target_pose = np.asarray(target_pose, dtype=np.float32)
     deadline = time.time() + max(0.0, float(timeout_sec))
@@ -52,6 +59,15 @@ def wait_until_tcp_near_target(
     last_rot_error = None
 
     while True:
+        if should_stop is not None and should_stop():
+            return {
+                "reached": False,
+                "interrupted": True,
+                "attempts": attempts,
+                "pos_error_m": float("nan") if last_pos_error is None else last_pos_error,
+                "rot_error_rad": float("nan") if last_rot_error is None else last_rot_error,
+                "current_pose": None if last_pose is None else last_pose.tolist(),
+            }
         attempts += 1
         result = robot.stream_arm_to_pose(target_pose.astype(float).tolist(), verbose=False)
         if result != 0:
@@ -66,6 +82,7 @@ def wait_until_tcp_near_target(
         if pos_error <= pos_tol_m and rot_error <= rot_tol_rad:
             return {
                 "reached": True,
+                "interrupted": False,
                 "attempts": attempts,
                 "pos_error_m": pos_error,
                 "rot_error_rad": rot_error,
@@ -74,6 +91,7 @@ def wait_until_tcp_near_target(
         if time.time() >= deadline:
             return {
                 "reached": False,
+                "interrupted": False,
                 "attempts": attempts,
                 "pos_error_m": last_pos_error,
                 "rot_error_rad": last_rot_error,

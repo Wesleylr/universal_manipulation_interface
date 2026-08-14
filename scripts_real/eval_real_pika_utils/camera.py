@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import cv2
 import numpy as np
@@ -139,10 +139,18 @@ def build_camera_visualization(camera_obs: dict, panel_width: int) -> np.ndarray
     return vis
 
 
-def show_camera_visualization(camera_obs: dict, window_name: str, panel_width: int) -> bool:
+def show_camera_visualization(
+    camera_obs: dict,
+    window_name: str,
+    panel_width: int,
+    key_handler: Callable[[int], bool] | None = None,
+) -> bool:
     vis = build_camera_visualization(camera_obs, panel_width=panel_width)
     cv2.imshow(window_name, vis)
     key = cv2.waitKey(1) & 0xFF
+    if key_handler is not None:
+        key_handler(key)
+        return key == 27
     return key in {ord("q"), 27}
 
 
@@ -153,10 +161,14 @@ def wait_with_camera_visualization(
     window_name: str,
     panel_width: int,
     vis_fps: float,
+    key_handler: Callable[[int], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> bool:
     deadline = time.time() + max(0.0, float(duration_sec))
     period = 1.0 / max(1.0, float(vis_fps))
     while True:
+        if should_stop is not None and should_stop():
+            return False
         remaining = deadline - time.time()
         if remaining <= 0:
             return False
@@ -166,7 +178,12 @@ def wait_with_camera_visualization(
         camera_obs = robot.get_all_camera_observations(
             fisheye_timeout=max(0.02, min(float(fisheye_timeout), remaining))
         )
-        if show_camera_visualization(camera_obs, window_name=window_name, panel_width=panel_width):
+        if show_camera_visualization(
+            camera_obs,
+            window_name=window_name,
+            panel_width=panel_width,
+            key_handler=key_handler,
+        ):
             return True
         remaining = deadline - time.time()
         if remaining > 0:

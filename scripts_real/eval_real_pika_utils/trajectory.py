@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import scipy.spatial.transform as st
@@ -37,6 +37,7 @@ class TrajectoryExecution:
     requested_duration_sec: float
     actual_duration_sec: float
     command_count: int
+    completed: bool = True
 
 
 class PoseTrajectoryExecutor:
@@ -84,6 +85,7 @@ class PoseTrajectoryExecutor:
         *,
         target_time: float | None = None,
         duration: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> TrajectoryExecution:
         """Synchronously stream one waypoint.
 
@@ -123,8 +125,12 @@ class PoseTrajectoryExecutor:
         actual_end_time = float(trajectory.times[-1])
 
         command_count = 0
+        completed = False
+        last_command_pose = self._last_command_pose.copy()
         tick = start_time
         while True:
+            if should_stop is not None and should_stop():
+                break
             now = time.monotonic()
             sample_time = min(now, actual_end_time)
             command_pose = _rotvec_pose_to_euler_pose(trajectory(sample_time))
@@ -132,14 +138,17 @@ class PoseTrajectoryExecutor:
             if result != 0:
                 raise RuntimeError(f"rm_movep_canfd failed with return code {result}")
             command_count += 1
+            last_command_pose = command_pose
             if sample_time >= actual_end_time:
+                completed = True
                 break
             tick += self.control_period
             precise_wait(min(tick, actual_end_time), time_func=time.monotonic)
 
-        self._last_command_pose = target_pose.copy()
+        self._last_command_pose = target_pose.copy() if completed else last_command_pose.copy()
         return TrajectoryExecution(
             requested_duration_sec=requested_duration,
             actual_duration_sec=actual_end_time - start_time,
             command_count=command_count,
+            completed=completed,
         )

@@ -56,6 +56,11 @@ from scripts_real.eval_real_pika_utils.geometry import (  # noqa: E402
     select_executable_action_window,
     transform_pose_mat,
 )
+from scripts_real.eval_real_pika_utils.fsm import (  # noqa: E402
+    GripperAutoTransitionEvaluator,
+    InferenceControl,
+    TaskFSM,
+)
 from scripts_real.eval_real_pika_utils.observation import (  # noqa: E402
     append_obs,
     build_policy_obs_batch,
@@ -84,12 +89,32 @@ OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 
 DEFAULT_START_TCP_POSE = [0.269801, 0.073681, 0.350999, -2.747, 0.58, -2.567]
+DEFAULT_TASK_CONFIG = REPO_ROOT / "scripts_real" / "task_configs" / "place_food.yaml"
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Evaluate a trained Pika real-robot checkpoint.")
     parser.add_argument("--checkpoint", "-c", type=Path, default=None, help="Path to diffusion_policy .ckpt")
     parser.add_argument("--output-dir", type=Path, default=Path("pika_real_eval_output"))
+    parser.add_argument(
+        "--task-config",
+        type=Path,
+        default=DEFAULT_TASK_CONFIG,
+        help="YAML file defining the ordered task FSM states.",
+    )
+    parser.add_argument(
+        "--auto-fsm",
+        dest="auto_fsm",
+        action="store_true",
+        default=True,
+        help="Enable config-driven automatic FSM transitions during real execution (default).",
+    )
+    parser.add_argument(
+        "--no-auto-fsm",
+        dest="auto_fsm",
+        action="store_false",
+        help="Disable automatic FSM transitions; q/n/b/r manual controls remain available.",
+    )
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--load-only", action="store_true", help="Only load the checkpoint/policy; do not initialize hardware")
     parser.add_argument(
@@ -174,6 +199,7 @@ def build_arg_parser():
 def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    task_fsm = TaskFSM.from_config(args.task_config)
     if args.control_hz <= 0 or args.arm_command_hz <= 0:
         parser.error("--control-hz and --arm-command-hz must be positive")
     if args.max_pos_speed <= 0 or args.max_rot_speed <= 0:
@@ -236,6 +262,8 @@ def main(argv=None):
         print(f"device: {device}")
         print(f"n_obs_steps: {n_obs_steps}")
         print(f"shape_meta: {json.dumps(shape_meta, indent=2)}")
+        print(f"task_fsm: {task_fsm.task_name}")
+        print(f"fsm_states: {[state.state_id for state in task_fsm.states]}")
         return 0
 
     log_path = args.output_dir / f"real_eval_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
@@ -261,6 +289,8 @@ def main(argv=None):
         realsense_serial_number=args.realsense_serial,
         pika_sdk_root=args.pika_sdk_root,
     )
+    inference_control = InferenceControl()
+    auto_transition_evaluator = GripperAutoTransitionEvaluator()
 
     try:
         robot.start(
@@ -288,11 +318,41 @@ def main(argv=None):
         start_rm_tcp_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
         start_rm_tcp_pose_mat = robot.arm_pose_to_matrix(start_rm_tcp_pose)
         trajectory_executor.reset(start_rm_tcp_pose)
+        task_fsm.start(start_rm_tcp_pose)
+        inference_control.start_terminal_listener()
 
         mode = "EXECUTE" if args.execute else "DRY-RUN"
         print(f"Starting real eval in {mode} mode (interpolated rm_movep_canfd). Log: {log_path}")
+        print(f"Task FSM: {task_fsm.task_name}; initial state: {task_fsm.current_state.state_id}")
 
         camera_window_created = False
+
+        def process_state_move(offset: int) -> None:
+            tcp_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
+            transition = task_fsm.move(offset, tcp_pose)
+            if transition is None:
+                boundary = "last" if offset > 0 else "first"
+                print(f"FSM already at the {boundary} state: {task_fsm.current_state.state_id}")
+                return
+            print(
+                f"FSM transition: {transition['from_state_id']} -> {transition['to_state_id']}; "
+                f"state_start_realman_tcp_pose={transition['state_start_realman_tcp_pose']}",
+                flush=True,
+            )
+
+        def pump_camera_events() -> bool:
+            if not camera_window_created:
+                time.sleep(0.05)
+                return False
+            key = cv2.waitKey(50) & 0xFF
+            inference_control.handle_key(key)
+            return key == 27
+
+        def wait_if_paused() -> tuple[float, bool]:
+            return inference_control.wait_until_resumed(
+                process_state_move,
+                pump_camera_events if args.visualize_cameras else None,
+            )
 
         def capture_history_observation() -> bool:
             nonlocal camera_window_created
@@ -310,6 +370,7 @@ def main(argv=None):
                     camera_obs,
                     window_name=args.camera_vis_window,
                     panel_width=args.camera_vis_panel_width,
+                    key_handler=inference_control.handle_key,
                 )
             else:
                 obs = capture_raw_observation(robot, shape_meta, args.fisheye_timeout)
@@ -317,31 +378,46 @@ def main(argv=None):
             append_obs(history, obs, n_obs_steps=n_obs_steps)
             return stop
 
-        def wait_until_control_deadline(deadline: float) -> bool:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            if args.visualize_cameras:
-                return wait_with_camera_visualization(
-                    robot,
-                    duration_sec=remaining,
-                    fisheye_timeout=args.fisheye_timeout,
-                    window_name=args.camera_vis_window,
-                    panel_width=args.camera_vis_panel_width,
-                    vis_fps=args.camera_vis_fps,
-                )
-            time.sleep(remaining)
-            return False
+        def wait_until_control_deadline(deadline: float) -> tuple[bool, bool]:
+            """Return (stop requested, inference interruption requested)."""
+            while True:
+                if inference_control.interruption_requested:
+                    return False, True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, False
+                wait_chunk = min(0.05, remaining)
+                if args.visualize_cameras:
+                    stop = wait_with_camera_visualization(
+                        robot,
+                        duration_sec=wait_chunk,
+                        fisheye_timeout=args.fisheye_timeout,
+                        window_name=args.camera_vis_window,
+                        panel_width=args.camera_vis_panel_width,
+                        vis_fps=args.camera_vis_fps,
+                        key_handler=inference_control.handle_key,
+                        should_stop=lambda: inference_control.interruption_requested,
+                    )
+                    if stop:
+                        return True, False
+                else:
+                    time.sleep(wait_chunk)
 
         print(f"Filling observation history with {n_obs_steps} real samples at {args.control_hz:.3f} Hz")
         history_deadline = time.monotonic()
         for history_idx in range(n_obs_steps):
+            _, stop_requested = wait_if_paused()
+            if stop_requested:
+                print("Camera visualization exit requested while filling observation history.")
+                return 0
+            inference_control.take_replan_request()
             if capture_history_observation():
                 print("Camera visualization exit requested while filling observation history.")
                 return 0
             if history_idx < n_obs_steps - 1:
                 history_deadline += dt
-                if wait_until_control_deadline(history_deadline):
+                stop_requested, _ = wait_until_control_deadline(history_deadline)
+                if stop_requested:
                     print("Camera visualization exit requested while filling observation history.")
                     return 0
         if obs_history_length(history) != n_obs_steps:
@@ -350,9 +426,37 @@ def main(argv=None):
                 f"got {obs_history_length(history)}"
             )
 
+        transition_cursor = 0
+        fresh_observation_required = False
         with log_path.open("w", encoding="utf-8") as f:
             for step_idx in range(args.max_steps):
                 stop_requested = False
+                while True:
+                    paused_for, stop_requested = wait_if_paused()
+                    replan_key_pressed = inference_control.take_replan_request()
+                    if stop_requested:
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        break
+                    if paused_for > 0.0 or replan_key_pressed:
+                        fresh_observation_required = True
+                    if fresh_observation_required:
+                        if capture_history_observation():
+                            print("Camera visualization exit requested; stopping eval loop.")
+                            stop_requested = True
+                            break
+                        current_rm_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
+                        trajectory_executor.reset(current_rm_pose)
+                        fresh_observation_required = False
+                    # q/p can arrive while camera capture is blocking. Never enter
+                    # policy inference until controls are stable around a fresh frame.
+                    if inference_control.interruption_requested:
+                        fresh_observation_required = True
+                        continue
+                    break
+                if stop_requested:
+                    break
+
+                prediction_fsm = task_fsm.snapshot()
                 obs_batch = build_policy_obs_batch(
                     history,
                     shape_meta,
@@ -373,8 +477,17 @@ def main(argv=None):
                 base_rm_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
 
                 executed = []
+                replan_requested = False
                 action_deadline = time.monotonic()
                 for action_idx in range(n_exec):
+                    if inference_control.interruption_requested:
+                        paused_for, stop_requested = wait_if_paused()
+                        inference_control.take_replan_request()
+                        replan_requested = True
+                        fresh_observation_required = True
+                        if stop_requested:
+                            print("Camera visualization exit requested; stopping eval loop.")
+                        break
                     raw_action = action_seq[action_idx]
                     model_action_idx = model_action_start_idx + action_idx
                     model_pose7d = model_action_to_pose7d(raw_action)
@@ -411,6 +524,7 @@ def main(argv=None):
                             target_pose,
                             clipped_gripper,
                             target_time=action_deadline,
+                            should_stop=lambda: inference_control.interruption_requested,
                         )
                     action_record = {
                         "model_action_idx": model_action_idx,
@@ -426,12 +540,36 @@ def main(argv=None):
                             "requested_duration_sec": trajectory_execution.requested_duration_sec,
                             "actual_duration_sec": trajectory_execution.actual_duration_sec,
                             "command_count": trajectory_execution.command_count,
+                            "completed": trajectory_execution.completed,
                         }
+                        if not trajectory_execution.completed:
+                            replan_requested = True
 
-                    if wait_until_control_deadline(action_deadline):
-                        print("Camera visualization exit requested; stopping eval loop.")
-                        stop_requested = True
+                    if inference_control.interruption_requested or replan_requested:
+                        paused_for, stop_requested = wait_if_paused()
+                        inference_control.take_replan_request()
+                        replan_requested = True
+                        fresh_observation_required = True
+                        action_record["interrupted_for_replan"] = True
                         executed.append(action_record)
+                        if stop_requested:
+                            print("Camera visualization exit requested; stopping eval loop.")
+                        break
+
+                    stop_requested, interrupted = wait_until_control_deadline(action_deadline)
+                    if stop_requested:
+                        print("Camera visualization exit requested; stopping eval loop.")
+                        executed.append(action_record)
+                        break
+                    if interrupted:
+                        paused_for, stop_requested = wait_if_paused()
+                        inference_control.take_replan_request()
+                        replan_requested = True
+                        fresh_observation_required = True
+                        action_record["interrupted_for_replan"] = True
+                        executed.append(action_record)
+                        if stop_requested:
+                            print("Camera visualization exit requested; stopping eval loop.")
                         break
 
                     if args.execute and args.wait_before_obs:
@@ -442,6 +580,7 @@ def main(argv=None):
                             rot_tol_rad=args.tcp_rot_tol,
                             timeout_sec=args.tcp_wait_timeout_sec,
                             poll_sec=args.tcp_wait_poll_sec,
+                            should_stop=lambda: inference_control.interruption_requested,
                         )
                         action_record["tcp_wait"] = tcp_wait
                         print(
@@ -451,15 +590,66 @@ def main(argv=None):
                             f"rot_err_deg={np.rad2deg(tcp_wait['rot_error_rad']):.2f} "
                             f"attempts={tcp_wait['attempts']}"
                         )
+                        if tcp_wait.get("interrupted", False):
+                            paused_for, stop_requested = wait_if_paused()
+                            inference_control.take_replan_request()
+                            replan_requested = True
+                            fresh_observation_required = True
+                            action_record["interrupted_for_replan"] = True
+                            executed.append(action_record)
+                            if stop_requested:
+                                print("Camera visualization exit requested; stopping eval loop.")
+                            break
 
                     if capture_history_observation():
                         print("Camera visualization exit requested; stopping eval loop.")
                         stop_requested = True
                     action_record["history_length"] = obs_history_length(history)
+                    if args.auto_fsm and args.execute and not stop_requested:
+                        actual_gripper_m = float(
+                            history["_gripper_distance"][-1].numpy().astype(np.float32).reshape(-1)[0]
+                        )
+                        auto_transition_evidence = auto_transition_evaluator.observe(
+                            task_fsm,
+                            model_gripper_m=gripper_distance,
+                            actual_gripper_m=actual_gripper_m,
+                        )
+                        action_record["actual_gripper_m"] = actual_gripper_m
+                        action_record["fsm_auto_transition_evaluation"] = auto_transition_evidence
+                        if auto_transition_evidence["triggered"]:
+                            state_start_pose = history["_rm_tcp_pose"][-1].numpy().astype(np.float32)
+                            transition = task_fsm.move(
+                                1,
+                                state_start_pose,
+                                reason="automatic_gripper",
+                                details=auto_transition_evidence,
+                            )
+                            if transition is not None:
+                                action_record["fsm_auto_transition"] = transition
+                                replan_requested = True
+                                trajectory_executor.reset(state_start_pose)
+                                print(
+                                    f"FSM automatic transition: {transition['from_state_id']} -> "
+                                    f"{transition['to_state_id']} "
+                                    f"(model={gripper_distance * 1000.0:.1f} mm, "
+                                    f"actual={actual_gripper_m * 1000.0:.1f} mm, "
+                                    f"contact={auto_transition_evidence['contact_detected']})",
+                                    flush=True,
+                                )
                     executed.append(action_record)
+                    if inference_control.interruption_requested:
+                        paused_for, pause_stop_requested = wait_if_paused()
+                        stop_requested = stop_requested or pause_stop_requested
+                        inference_control.take_replan_request()
+                        replan_requested = True
+                        fresh_observation_required = True
                     if stop_requested:
                         break
+                    if replan_requested:
+                        break
 
+                fsm_transitions = task_fsm.transitions_since(transition_cursor)
+                transition_cursor = task_fsm.transition_count
                 record = {
                     "step": step_idx,
                     "timestamp": time.time(),
@@ -469,6 +659,11 @@ def main(argv=None):
                     "max_pos_speed": args.max_pos_speed,
                     "max_rot_speed": args.max_rot_speed,
                     "wait_before_obs": bool(args.wait_before_obs),
+                    "auto_fsm_enabled": bool(args.auto_fsm and args.execute),
+                    "fsm": prediction_fsm,
+                    "fsm_at_record_end": task_fsm.snapshot(),
+                    "fsm_transitions": fsm_transitions,
+                    "replan_requested": replan_requested,
                     "actions": executed,
                 }
                 f.write(json.dumps(record) + "\n")
@@ -477,6 +672,7 @@ def main(argv=None):
                 if stop_requested:
                     break
     finally:
+        inference_control.close()
         if args.visualize_cameras:
             try:
                 cv2.destroyWindow(args.camera_vis_window)

@@ -1,0 +1,87 @@
+task: place_food
+initial_state: open_lid
+allow_wrap: false
+
+# State-specific explicit rules can be added under `rules` without changing
+# the generic FSM loader. The evaluator records the TCP pose at every entry.
+states:
+  - id: open_lid
+    label: Open pot lid
+    description: Grasp and open the lid from the pot.
+    rules:
+      auto_transition:
+        type: gripper
+        model_operator: lt
+        model_threshold_m: 0.030
+        confirmation: contact
+        min_state_duration_sec: 0.5
+        consecutive_samples: 1
+        contact:
+          min_actual_minus_model_m: 0.003
+          stable_tolerance_m: 0.0015
+          window_samples: 3
+
+  - id: place_lid_aside
+    label: Place lid aside
+    description: Move the opened lid to the designated side location.
+    rules:
+      auto_transition:
+        type: gripper
+        model_operator: gt
+        model_threshold_m: 0.080
+        confirmation: actual
+        actual_operator: gt
+        actual_threshold_m: 0.075
+        min_state_duration_sec: 0.5
+        consecutive_samples: 3
+
+  - id: grasp_pear
+    label: Grasp pear
+    description: Approach and grasp the pear.
+    rules:
+      auto_transition:
+        type: gripper
+        model_operator: lt
+        model_threshold_m: 0.070
+        confirmation: contact
+        min_state_duration_sec: 0.5
+        consecutive_samples: 1
+        contact:
+          min_actual_minus_model_m: 0.003
+          stable_tolerance_m: 0.0015
+          window_samples: 3
+
+  - id: place_pear_in_pot
+    label: Place pear in pot
+    description: Move the pear into the pot and release it.
+    rules:
+      auto_transition:
+        type: gripper
+        model_operator: gt
+        model_threshold_m: 0.080
+        confirmation: actual
+        actual_operator: gt
+        actual_threshold_m: 0.075
+        min_state_duration_sec: 0.5
+        consecutive_samples: 3
+
+  - id: grasp_lid
+    label: Grasp lid
+    description: Return to and grasp the lid.
+    rules:
+      auto_transition:
+        type: gripper
+        model_operator: lt
+        model_threshold_m: 0.030
+        confirmation: contact
+        min_state_duration_sec: 0.5
+        consecutive_samples: 1
+        contact:
+          min_actual_minus_model_m: 0.003
+          stable_tolerance_m: 0.0015
+          window_samples: 3
+
+  - id: close_lid
+    label: Close pot lid
+    description: Move the lid back onto the pot and close it.
+    rules: {}

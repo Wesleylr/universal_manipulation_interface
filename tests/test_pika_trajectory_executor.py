@@ -78,3 +78,30 @@ def test_executor_extends_duration_to_respect_translation_speed_limit():
     assert np.isclose(result.actual_duration_sec, 1.0)
     assert 11 <= result.command_count <= 12
     np.testing.assert_allclose(robot.commands[-1], target, atol=1e-6)
+
+
+def test_executor_can_interrupt_a_waypoint_for_immediate_replanning():
+    robot = _FakeRobot()
+    clock = _FakeClock()
+    executor = PoseTrajectoryExecutor(
+        robot,
+        command_hz=100.0,
+        max_pos_speed=100.0,
+        max_rot_speed=100.0,
+    )
+    target = np.asarray([0.1, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    with (
+        patch("scripts_real.eval_real_pika_utils.trajectory.time.monotonic", clock.monotonic),
+        patch("scripts_real.eval_real_pika_utils.trajectory.precise_wait", clock.wait),
+    ):
+        executor.reset(np.zeros(6))
+        result = executor.execute_waypoint(
+            target,
+            duration=0.1,
+            should_stop=lambda: len(robot.commands) >= 2,
+        )
+
+    assert result.completed is False
+    assert result.command_count == 2
+    assert robot.commands[-1][0] < target[0]
