@@ -249,16 +249,18 @@ class PikaRobot:
         print(result)
         return result
 
-    def move_arm_to_pose(self, target_pose, speed=None, block=True):
+    def move_arm_to_pose(self, target_pose, speed=None, block=True, verbose=True):
         target_pose = self._normalize_pose(target_pose)
         speed = self.arm_speed if speed is None else int(speed)
         block_flag = 1 if block else 0
 
         arm = self._require_arm()
-        print(f"Target arm pose: {target_pose}")
-        print(f"Move block: {block_flag}")
+        if verbose:
+            print(f"Target arm pose: {target_pose}")
+            print(f"Move block: {block_flag}")
         result = arm.rm_movel(target_pose, speed, 0, 0, block_flag)
-        print(result)
+        if verbose:
+            print(result)
         return result
 
     def follow_arm_to_pose(self, target_pose, verbose=True):
@@ -453,7 +455,7 @@ class PikaRobot:
         )
         return self
 
-    def get_all_camera_observations(self, fisheye_timeout=5.0):
+    def get_all_camera_observations(self, fisheye_timeout=5.0, verbose=True):
         if not self.cameras_ready:
             self.start_cameras(fisheye_timeout=fisheye_timeout)
 
@@ -505,12 +507,13 @@ class PikaRobot:
                 },
             },
         }
-        print(
-            "Camera observations captured: "
-            f"fisheye={observation['cameras']['fisheye']['shape']}, "
-            f"realsense_color={observation['cameras']['realsense']['color_shape']}, "
-            f"realsense_depth={observation['cameras']['realsense']['depth_shape']}"
-        )
+        if verbose:
+            print(
+                "Camera observations captured: "
+                f"fisheye={observation['cameras']['fisheye']['shape']}, "
+                f"realsense_color={observation['cameras']['realsense']['color_shape']}, "
+                f"realsense_depth={observation['cameras']['realsense']['depth_shape']}"
+            )
         return observation
 
     def enable_gripper(self):
@@ -539,7 +542,7 @@ class PikaRobot:
             return GRIPPER_OFFSET_MID_MM
         return GRIPPER_OFFSET_LOW_MM
 
-    def set_gripper_distance(self, target_distance_m=None, label="Gripper"):
+    def set_gripper_distance(self, target_distance_m=None, label="Gripper", verbose=True):
         """Set gripper using dataset/model units: meters."""
         controller = self.connect_gripper()
         if not self._gripper_enabled:
@@ -549,7 +552,9 @@ class PikaRobot:
             target_distance_m = self.gripper_distance_m
         target_distance_mm = self._gripper_m_to_mm(target_distance_m)
         offset_mm = self._gripper_offset_mm(target_distance_mm)
-        command_distance_mm = target_distance_mm - offset_mm
+        # The calibration offset can be larger than a near-closed model target.
+        # Never forward the resulting negative distance to the Pika controller.
+        command_distance_mm = max(0.0, target_distance_mm - offset_mm)
         if not controller.set_gripper_distance(command_distance_mm):
             raise RuntimeError(
                 f"Failed to move gripper to {command_distance_mm:.1f} mm "
@@ -558,10 +563,11 @@ class PikaRobot:
 
         current_distance = controller.get_gripper_distance()
         current_text = "unknown" if current_distance is None else f"{current_distance:.1f} mm"
-        print(
-            f"{label}: target={target_distance_mm:.1f} mm, "
-            f"command={command_distance_mm:.1f} mm, offset={offset_mm:.1f} mm, current={current_text}"
-        )
+        if verbose:
+            print(
+                f"{label}: target={target_distance_mm:.1f} mm, "
+                f"command={command_distance_mm:.1f} mm, offset={offset_mm:.1f} mm, current={current_text}"
+            )
         if current_distance is None:
             return None
         return self._gripper_mm_to_m(current_distance)
