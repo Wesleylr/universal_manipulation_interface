@@ -30,8 +30,8 @@ DEFAULT_REALSENSE_SERIAL_NUMBER = None
 DEFAULT_CAMERA_OUTPUT_DIR = Path("gripper_camera_output")
 DEFAULT_PIKA_SDK_ROOT = Path("/home/ubuntu/Documents/CodeField/zehao/pika_sdk")
 
-GRIPPER_OFFSET_MID_MM = 2.0
-GRIPPER_OFFSET_LOW_MM = 10.0
+GRIPPER_OFFSET_MID_MM = 4.0
+GRIPPER_OFFSET_LOW_MM = 8.0
 
 
 def _matrix_to_numpy(matrix):
@@ -551,7 +551,7 @@ class PikaRobot:
     def _gripper_offset_mm(target_distance_mm):
         if target_distance_mm >= 85.0:
             return 0.0
-        if target_distance_mm >= 80.0:
+        if target_distance_mm >= 60.0:
             return GRIPPER_OFFSET_MID_MM
         return GRIPPER_OFFSET_LOW_MM
 

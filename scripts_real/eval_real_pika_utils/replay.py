@@ -132,17 +132,29 @@ def build_pika_relative_actions(
 
     Every target is expressed relative to ``base_frame``. This is the key
     operation used at a replay chunk boundary: the data trajectory is rebased
-    once, then the resulting relative targets are anchored to the newly read
-    real TCP pose by the real-machine geometry helper.
+    once, then the resulting relative targets are anchored to the previous
+    commanded TCP target by the real-machine geometry helper.
     """
     target_frames = np.asarray(target_frames, dtype=np.int64)
     if target_frames.ndim != 1 or len(target_frames) == 0:
         raise ValueError("target_frames must be a non-empty one-dimensional sequence")
     if base_frame < 0 or base_frame >= trajectory.num_frames:
         raise IndexError(f"base_frame out of range: {base_frame}")
-    if np.any(target_frames <= base_frame) or np.any(target_frames >= trajectory.num_frames):
+    if np.any(target_frames < 0) or np.any(target_frames >= trajectory.num_frames):
         raise IndexError(
-            f"target_frames must be after base_frame={base_frame} and below {trajectory.num_frames}: "
+            f"target_frames must be in [0, {trajectory.num_frames}): "
+            f"{target_frames.tolist()}"
+        )
+    offsets = target_frames - base_frame
+    if np.any(offsets == 0) or not (np.all(offsets > 0) or np.all(offsets < 0)):
+        raise IndexError(
+            f"target_frames must all be before or all be after base_frame={base_frame}: "
+            f"{target_frames.tolist()}"
+        )
+    direction = 1 if offsets[0] > 0 else -1
+    if len(target_frames) > 1 and np.any(np.diff(target_frames) * direction <= 0):
+        raise ValueError(
+            f"target_frames must be strictly ordered away from base_frame={base_frame}: "
             f"{target_frames.tolist()}"
         )
 
@@ -168,3 +180,53 @@ def iter_replay_chunks(start_frame: int, end_frame: int, chunk_size: int):
         target_frames = np.arange(base_frame + 1, last_target + 1, dtype=np.int64)
         yield base_frame, target_frames
         base_frame = last_target
+
+
+def iter_reverse_replay_chunks(start_frame: int, chunk_size: int, stop_frame: int = 0):
+    """Yield descending replay chunks from ``start_frame`` through ``stop_frame``."""
+    if start_frame <= stop_frame:
+        raise ValueError(
+            f"start_frame must be greater than stop_frame, got {start_frame}:{stop_frame}"
+        )
+    if stop_frame < 0:
+        raise ValueError(f"stop_frame must be non-negative, got {stop_frame}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+
+    base_frame = start_frame
+    while base_frame > stop_frame:
+        last_target = max(base_frame - chunk_size, stop_frame)
+        target_frames = np.arange(base_frame - 1, last_target - 1, -1, dtype=np.int64)
+        yield base_frame, target_frames
+        base_frame = last_target
+
+
+def find_nearest_frame_for_timestamp(
+    trajectory: PikaEpisodeTrajectory,
+    timestamp: float,
+) -> int:
+    """Return the synchronized frame nearest to an in-range dataset timestamp.
+
+    Ties resolve to the earlier frame so reverse replay never begins after the
+    requested timestamp.
+    """
+    timestamp = float(timestamp)
+    if not np.isfinite(timestamp):
+        raise ValueError(f"Timestamp must be finite, got {timestamp}")
+    first_timestamp = float(trajectory.timestamps[0])
+    last_timestamp = float(trajectory.timestamps[-1])
+    if timestamp < first_timestamp or timestamp > last_timestamp:
+        raise ValueError(
+            f"Timestamp {timestamp} is outside episode range "
+            f"[{first_timestamp}, {last_timestamp}]"
+        )
+
+    right = int(np.searchsorted(trajectory.timestamps, timestamp, side="left"))
+    if right == 0:
+        return 0
+    if right == trajectory.num_frames:
+        return trajectory.num_frames - 1
+    left = right - 1
+    if timestamp - trajectory.timestamps[left] <= trajectory.timestamps[right] - timestamp:
+        return left
+    return right

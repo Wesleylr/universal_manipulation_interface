@@ -322,7 +322,7 @@ def main(argv=None):
         inference_control.start_terminal_listener()
 
         mode = "EXECUTE" if args.execute else "DRY-RUN"
-        print(f"Starting real eval in {mode} mode (interpolated rm_movep_canfd). Log: {log_path}")
+        print(f"Starting real eval in {mode} mode (interpolated rm_movep_follow). Log: {log_path}")
         print(f"Task FSM: {task_fsm.task_name}; initial state: {task_fsm.current_state.state_id}")
 
         camera_window_created = False
@@ -654,7 +654,7 @@ def main(argv=None):
                     "step": step_idx,
                     "timestamp": time.time(),
                     "execute": bool(args.execute),
-                    "arm_command_mode": "interpolated_rm_movep_canfd",
+                    "arm_command_mode": "interpolated_rm_movep_follow",
                     "arm_command_hz": args.arm_command_hz,
                     "max_pos_speed": args.max_pos_speed,
                     "max_rot_speed": args.max_rot_speed,

@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Replay one synchronized Pika sensor episode on a RealMan arm and gripper.
 
-The script is dry-run by default. With ``--execute``, each chunk is rebased to
-the actual TCP pose read at that chunk boundary. Within the chunk, recorded
-Pika relative targets are converted with the same geometry used by
-``eval_real_pika.py`` and streamed to the robot.
+The script is dry-run by default. With ``--execute``, the first chunk is
+anchored to the initial actual TCP pose and later chunks continue from the
+previous commanded target. Recorded Pika relative targets are converted with
+the same geometry used by ``eval_real_pika.py`` and streamed to the robot.
+Use ``--reverse-from-timestamp`` to replay backward from a synchronized data
+timestamp through the beginning of the episode.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import queue
 import sys
+import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -30,10 +35,12 @@ from scripts_real.eval_real_pika_utils.geometry import (  # noqa: E402
 )
 from scripts_real.eval_real_pika_utils.replay import (  # noqa: E402
     build_pika_relative_actions,
+    find_nearest_frame_for_timestamp,
     iter_replay_chunks,
+    iter_reverse_replay_chunks,
     load_pika_episode,
 )
-from scripts_real.eval_real_pika_utils.trajectory import PoseTrajectoryExecutor  # noqa: E402
+from scripts_real.eval_real_pika_utils.trajectory import ThreadedPoseTrajectoryExecutor  # noqa: E402
 from umi.real_world.pika_real_env import (  # noqa: E402
     DEFAULT_ARM_IP,
     DEFAULT_ARM_PORT,
@@ -56,6 +63,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gripper-source", default="gripper/encoder/pika")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--end-frame", type=int, default=None, help="Exclusive; defaults to the episode end")
+    parser.add_argument(
+        "--reverse-from-timestamp",
+        type=float,
+        default=None,
+        metavar="TIMESTAMP",
+        help=(
+            "Replay backward from the synchronized frame nearest this dataset timestamp "
+            "through frame 0. Cannot be combined with --start-frame/--end-frame."
+        ),
+    )
     parser.add_argument("--chunk-size", "--chunk", type=int, default=16)
     parser.add_argument(
         "--control-hz",
@@ -79,7 +96,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--max-translation", type=float, default=0.5, help="Maximum chunk-relative Pika component (m).")
     parser.add_argument("--max-rotation", type=float, default=0.5, help="Maximum chunk-relative Pika rotvec component (rad).")
-    parser.add_argument("--max-step-translation", type=float, default=0.05, help="Abort above this consecutive RM target distance (m).")
+    parser.add_argument("--max-step-translation", type=float, default=0.08, help="Abort above this consecutive RM target distance (m).")
     parser.add_argument("--max-step-rotation", type=float, default=0.35, help="Abort above this consecutive RM target rotation (rad).")
     parser.add_argument("--gripper-min", type=float, default=0.0)
     parser.add_argument("--gripper-max", type=float, default=0.10)
@@ -93,12 +110,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_frame_range(args, num_frames: int, parser: argparse.ArgumentParser) -> tuple[int, int]:
-    end_frame = num_frames if args.end_frame is None else args.end_frame
-    if args.start_frame < 0 or args.start_frame >= num_frames - 1:
-        parser.error(f"--start-frame must be in [0, {num_frames - 2}]")
-    if end_frame <= args.start_frame + 1 or end_frame > num_frames:
-        parser.error(f"--end-frame must be in [{args.start_frame + 2}, {num_frames}]")
+def _validate_common_args(args, parser: argparse.ArgumentParser) -> None:
     if args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
     if args.print_every < 1:
@@ -111,7 +123,37 @@ def _validate_frame_range(args, num_frames: int, parser: argparse.ArgumentParser
         parser.error("--arm-command-hz, --max-pos-speed and --max-rot-speed must be positive")
     if args.gripper_command_threshold < 0:
         parser.error("--gripper-command-threshold must be non-negative")
-    return args.start_frame, end_frame
+
+
+def _resolve_replay_range(args, trajectory, parser: argparse.ArgumentParser) -> tuple[int, int, bool]:
+    _validate_common_args(args, parser)
+    num_frames = trajectory.num_frames
+    if args.reverse_from_timestamp is not None:
+        if args.start_frame != 0 or args.end_frame is not None:
+            parser.error("--reverse-from-timestamp cannot be combined with --start-frame/--end-frame")
+        try:
+            start_frame = find_nearest_frame_for_timestamp(
+                trajectory,
+                args.reverse_from_timestamp,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if start_frame == 0:
+            parser.error("--reverse-from-timestamp resolves to frame 0; there are no earlier frames to replay")
+        return start_frame, 0, True
+
+    end_frame = num_frames if args.end_frame is None else args.end_frame
+    if args.start_frame < 0 or args.start_frame >= num_frames - 1:
+        parser.error(f"--start-frame must be in [0, {num_frames - 2}]")
+    if end_frame <= args.start_frame + 1 or end_frame > num_frames:
+        parser.error(f"--end-frame must be in [{args.start_frame + 2}, {num_frames}]")
+    return args.start_frame, end_frame, False
+
+
+def _iter_selected_chunks(start_frame: int, end_frame: int, chunk_size: int, reverse: bool):
+    if reverse:
+        return iter_reverse_replay_chunks(start_frame, chunk_size, stop_frame=end_frame)
+    return iter_replay_chunks(start_frame, end_frame, chunk_size)
 
 
 def _pose_distance(robot: PikaRobot, pose_a: np.ndarray, pose_b: np.ndarray) -> tuple[float, float]:
@@ -129,11 +171,100 @@ def _q_requested(key_counter, key_code_cls) -> bool:
     return any(event == key_code_cls(char="q") for event in key_counter.get_press_events())
 
 
+@dataclass
+class _GripperRequest:
+    distance_m: float
+    label: str
+    done: threading.Event = field(default_factory=threading.Event)
+    error: BaseException | None = None
 
-def _dry_run(trajectory, start_frame: int, end_frame: int, args) -> None:
+
+class _AsyncGripperWorker:
+    """Execute Pika serial commands without blocking the arm follow thread."""
+
+    def __init__(self, robot: PikaRobot) -> None:
+        self._robot = robot
+        self._requests: queue.Queue[_GripperRequest | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._worker_error: BaseException | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("Gripper worker has already been started")
+        self._thread = threading.Thread(
+            target=self._run,
+            name="pika-gripper-worker",
+            daemon=True,
+        )
+        self._thread.start()
+        if not self._ready.wait(timeout=5.0):
+            raise RuntimeError("Timed out starting the gripper worker")
+        self.raise_if_failed()
+
+    def submit(self, distance_m: float, label: str, *, wait: bool = False) -> _GripperRequest:
+        if self._thread is None:
+            raise RuntimeError("Gripper worker has not been started")
+        self.raise_if_failed()
+        request = _GripperRequest(distance_m=float(distance_m), label=label)
+        self._requests.put(request)
+        if wait:
+            while not request.done.wait(timeout=0.1):
+                self.raise_if_failed()
+            if request.error is not None:
+                raise RuntimeError(f"{label} failed") from request.error
+            self.raise_if_failed()
+        return request
+
+    def raise_if_failed(self) -> None:
+        if self._worker_error is not None:
+            raise RuntimeError("Gripper worker failed") from self._worker_error
+
+    def close(self) -> None:
+        if self._thread is None:
+            return
+        self._requests.put(None)
+        self._thread.join()
+        self._thread = None
+        self.raise_if_failed()
+
+    def _run(self) -> None:
+        active_request = None
+        self._ready.set()
+        try:
+            while True:
+                request = self._requests.get()
+                if request is None:
+                    break
+                active_request = request
+                try:
+                    self._robot.set_gripper_distance(request.distance_m, label=request.label)
+                except BaseException as exc:
+                    request.error = exc
+                    raise
+                finally:
+                    request.done.set()
+                    active_request = None
+        except BaseException as exc:
+            self._worker_error = exc
+            if active_request is not None:
+                active_request.error = exc
+                active_request.done.set()
+            while True:
+                try:
+                    request = self._requests.get_nowait()
+                except queue.Empty:
+                    break
+                if request is not None:
+                    request.error = exc
+                    request.done.set()
+
+
+
+def _dry_run(trajectory, start_frame: int, end_frame: int, reverse: bool, args) -> None:
     print("DRY-RUN: hardware will not be initialized. Add --execute to move the robot.")
     for chunk_idx, (base_frame, target_frames) in enumerate(
-        iter_replay_chunks(start_frame, end_frame, args.chunk_size)
+        _iter_selected_chunks(start_frame, end_frame, args.chunk_size, reverse)
     ):
         actions = build_pika_relative_actions(trajectory, base_frame, target_frames)
         print(
@@ -162,11 +293,18 @@ def _dry_run(trajectory, start_frame: int, end_frame: int, args) -> None:
             )
 
 
-def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: float, args) -> None:
+def _execute_replay(
+    trajectory,
+    start_frame: int,
+    end_frame: int,
+    reverse: bool,
+    control_hz: float,
+    args,
+) -> None:
     if not args.yes:
         print("WARNING: this will move the real arm and gripper.")
-        response = input("Type REPLAY to continue: ").strip()
-        if response != "REPLAY":
+        response = input("Type r to continue: ").strip()
+        if response != "r":
             print("Replay cancelled.")
             return
 
@@ -182,6 +320,8 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
 
     key_counter = None
     key_code_cls = None
+    trajectory_executor = None
+    gripper_worker = None
     try:
         robot.start(
             connect_arm=True,
@@ -189,17 +329,22 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
             connect_cameras=False,
             enable_gripper=True,
         )
-        trajectory_executor = PoseTrajectoryExecutor(
+        initial_rm_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
+        trajectory_executor = ThreadedPoseTrajectoryExecutor(
             robot,
             command_hz=args.arm_command_hz,
             max_pos_speed=args.max_pos_speed,
             max_rot_speed=args.max_rot_speed,
         )
+        trajectory_executor.start(initial_rm_pose)
+        gripper_worker = _AsyncGripperWorker(robot)
+        gripper_worker.start()
+        print(f"Arm follow thread running continuously at {args.arm_command_hz:.1f} Hz.")
         if not args.skip_initial_gripper:
             initial_gripper = float(trajectory.gripper_distances[start_frame])
             if not args.gripper_min <= initial_gripper <= args.gripper_max:
                 raise ValueError(f"Initial gripper target out of bounds: {initial_gripper:.6f} m")
-            robot.set_gripper_distance(initial_gripper, label="Initial replay gripper")
+            gripper_worker.submit(initial_gripper, label="Initial replay gripper", wait=True)
             last_gripper_command = initial_gripper
         else:
             last_gripper_command = None
@@ -213,16 +358,16 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
             print("Press q to stop submitting new replay commands.")
 
         dt = 1.0 / control_hz
+        command_anchor = initial_rm_pose.copy()
         with log_path.open("w", encoding="utf-8") as log_file:
             for chunk_idx, (base_frame, target_frames) in enumerate(
-                iter_replay_chunks(start_frame, end_frame, args.chunk_size)
+                _iter_selected_chunks(start_frame, end_frame, args.chunk_size, reverse)
             ):
                 if _q_requested(key_counter, key_code_cls):
                     print("q pressed; stopping before the next chunk.")
                     break
 
-                base_rm_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
-                trajectory_executor.reset(base_rm_pose)
+                base_rm_pose = command_anchor.copy()
                 actions = build_pika_relative_actions(trajectory, base_frame, target_frames)
                 print(
                     f"chunk={chunk_idx} base_frame={base_frame} "
@@ -278,12 +423,14 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
                         or abs(gripper_distance - last_gripper_command) >= args.gripper_command_threshold
                     )
                     if send_gripper:
-                        robot.set_gripper_distance(gripper_distance, label="Replay gripper")
+                        gripper_worker.submit(gripper_distance, label="Replay gripper")
                     chunk_deadline += dt
                     trajectory_execution = trajectory_executor.execute_waypoint(
                         target_pose,
                         target_time=chunk_deadline,
                     )
+                    command_anchor = target_pose.copy()
+                    gripper_worker.raise_if_failed()
                     if send_gripper:
                         last_gripper_command = gripper_distance
                     if local_idx % args.print_every == 0 or local_idx == len(converted) - 1:
@@ -295,8 +442,11 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
                         "chunk": chunk_idx,
                         "base_frame": base_frame,
                         "frame": frame_idx,
+                        "direction": "reverse" if reverse else "forward",
+                        "data_timestamp": float(trajectory.timestamps[frame_idx]),
                         "timestamp": time.time(),
                         "anchor_rm_pose": base_rm_pose.tolist(),
+                        "anchor_source": "initial_actual_tcp" if chunk_idx == 0 else "previous_commanded_target",
                         "raw_action": action.tolist(),
                         "pika_delta_pose": debug["pika_delta_pose"].tolist(),
                         "rm_delta_pose": debug["rm_delta_pose"].tolist(),
@@ -314,15 +464,23 @@ def _execute_replay(trajectory, start_frame: int, end_frame: int, control_hz: fl
                     log_file.write(json.dumps(record) + "\n")
                     log_file.flush()
 
-                actual_end_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
-                print(f"chunk={chunk_idx} actual_end_rm_pose={format_float_list(actual_end_pose)}")
+                print(f"chunk={chunk_idx} commanded_end_rm_pose={format_float_list(command_anchor)}")
                 if stopped:
                     break
         print(f"Replay log: {log_path}")
     finally:
+        cleanup_errors = []
         if key_counter is not None:
             key_counter.stop()
+
+        if trajectory_executor is not None:
+            try:
+                trajectory_executor.close()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
         robot.close()
+        if cleanup_errors and sys.exc_info()[0] is None:
+            raise cleanup_errors[0]
 
 
 def main(argv=None) -> int:
@@ -334,20 +492,29 @@ def main(argv=None) -> int:
         pose_source=args.pose_source,
         gripper_source=args.gripper_source,
     )
-    start_frame, end_frame = _validate_frame_range(args, trajectory.num_frames, parser)
+    start_frame, end_frame, reverse = _resolve_replay_range(args, trajectory, parser)
     control_hz = trajectory.estimated_hz if args.control_hz <= 0 else float(args.control_hz)
     if control_hz <= 0:
         parser.error("--control-hz must be positive, or <=0 to use a valid recorded rate")
 
     print(f"Episode: {trajectory.episode_dir}")
-    print(
-        f"Frames: {trajectory.num_frames}; replay range: [{start_frame}, {end_frame}); "
-        f"chunk_size={args.chunk_size}; control_hz={control_hz:.3f}"
-    )
-    if args.execute:
-        _execute_replay(trajectory, start_frame, end_frame, control_hz, args)
+    if reverse:
+        print(
+            f"Frames: {trajectory.num_frames}; reverse replay: "
+            f"frame {start_frame} (timestamp={trajectory.timestamps[start_frame]:.9f}) -> "
+            f"frame 0 (timestamp={trajectory.timestamps[0]:.9f}); "
+            f"requested_timestamp={args.reverse_from_timestamp:.9f}; "
+            f"chunk_size={args.chunk_size}; control_hz={control_hz:.3f}"
+        )
     else:
-        _dry_run(trajectory, start_frame, end_frame, args)
+        print(
+            f"Frames: {trajectory.num_frames}; replay range: [{start_frame}, {end_frame}); "
+            f"chunk_size={args.chunk_size}; control_hz={control_hz:.3f}"
+        )
+    if args.execute:
+        _execute_replay(trajectory, start_frame, end_frame, reverse, control_hz, args)
+    else:
+        _dry_run(trajectory, start_frame, end_frame, reverse, args)
     return 0
 
 

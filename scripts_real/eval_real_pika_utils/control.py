@@ -69,9 +69,9 @@ def wait_until_tcp_near_target(
                 "current_pose": None if last_pose is None else last_pose.tolist(),
             }
         attempts += 1
-        result = robot.stream_arm_to_pose(target_pose.astype(float).tolist(), verbose=False)
+        result = robot.follow_arm_to_pose(target_pose.astype(float).tolist(), verbose=False)
         if result != 0:
-            raise RuntimeError(f"rm_movep_canfd failed while waiting for TCP target, return code {result}")
+            raise RuntimeError(f"rm_movep_follow failed while waiting for TCP target, return code {result}")
 
         current_pose = np.asarray(robot.get_current_arm_pose(verbose=False), dtype=np.float32)
         pos_error, rot_error = tcp_pose_error(robot, current_pose, target_pose)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 import numpy as np
@@ -41,7 +43,7 @@ class TrajectoryExecution:
 
 
 class PoseTrajectoryExecutor:
-    """Interpolate waypoints and stream them through ``rm_movep_canfd``.
+    """Interpolate waypoints and stream them through ``rm_movep_follow``.
 
     Translation is piecewise linear and orientation uses quaternion Slerp,
     matching the interpolation controller used by the reference Pika env.
@@ -134,15 +136,18 @@ class PoseTrajectoryExecutor:
             now = time.monotonic()
             sample_time = min(now, actual_end_time)
             command_pose = _rotvec_pose_to_euler_pose(trajectory(sample_time))
-            result = self.robot.stream_arm_to_pose(command_pose.tolist(), verbose=False)
+            result = self.robot.follow_arm_to_pose(command_pose.tolist(), verbose=False)
             if result != 0:
-                raise RuntimeError(f"rm_movep_canfd failed with return code {result}")
+                raise RuntimeError(f"rm_movep_follow failed with return code {result}")
             command_count += 1
             last_command_pose = command_pose
             if sample_time >= actual_end_time:
                 completed = True
                 break
             tick += self.control_period
+            now = time.monotonic()
+            if tick <= now:
+                tick = now + self.control_period
             precise_wait(min(tick, actual_end_time), time_func=time.monotonic)
 
         self._last_command_pose = target_pose.copy() if completed else last_command_pose.copy()
@@ -152,3 +157,174 @@ class PoseTrajectoryExecutor:
             command_count=command_count,
             completed=completed,
         )
+
+
+@dataclass
+class _ThreadedTrajectoryRequest:
+    kind: str
+    pose: np.ndarray
+    target_time: float | None = None
+    duration: float | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+    result: TrajectoryExecution | np.ndarray | None = None
+    error: BaseException | None = None
+
+
+class ThreadedPoseTrajectoryExecutor:
+    """Run Cartesian interpolation in one fixed-rate arm command thread.
+
+    The worker keeps resending the last commanded pose while idle, so logging,
+    gripper I/O, and chunk-boundary work cannot interrupt ``rm_movep_follow``.
+    """
+
+    def __init__(
+        self,
+        robot: PikaRobot,
+        command_hz: float = 125.0,
+        max_pos_speed: float = 0.25,
+        max_rot_speed: float = 0.6,
+    ) -> None:
+        self._executor = PoseTrajectoryExecutor(
+            robot,
+            command_hz=command_hz,
+            max_pos_speed=max_pos_speed,
+            max_rot_speed=max_rot_speed,
+        )
+        self._robot = robot
+        self._requests: queue.Queue[_ThreadedTrajectoryRequest] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._worker_error: BaseException | None = None
+        self._active_request: _ThreadedTrajectoryRequest | None = None
+
+    @property
+    def command_hz(self) -> float:
+        return self._executor.command_hz
+
+    def start(self, pose: np.ndarray | None = None) -> np.ndarray:
+        if self._thread is not None:
+            raise RuntimeError("Arm follow thread has already been started")
+        initial_pose = self._executor.reset(pose)
+        self._thread = threading.Thread(
+            target=self._run,
+            name="realman-follow-thread",
+            daemon=True,
+        )
+        self._thread.start()
+        if not self._ready_event.wait(timeout=5.0):
+            raise RuntimeError("Timed out starting the arm follow thread")
+        self.raise_if_failed()
+        return initial_pose
+
+    def raise_if_failed(self) -> None:
+        if self._worker_error is not None:
+            raise RuntimeError("Arm follow thread failed") from self._worker_error
+
+    def reset(self, pose: np.ndarray) -> np.ndarray:
+        request = _ThreadedTrajectoryRequest(kind="reset", pose=np.asarray(pose, dtype=np.float64))
+        return self._submit_and_wait(request)  # type: ignore[return-value]
+
+    def execute_waypoint(
+        self,
+        target_pose: np.ndarray,
+        *,
+        target_time: float | None = None,
+        duration: float | None = None,
+    ) -> TrajectoryExecution:
+        if (target_time is None) == (duration is None):
+            raise ValueError("Supply exactly one of target_time or duration")
+        request = _ThreadedTrajectoryRequest(
+            kind="waypoint",
+            pose=np.asarray(target_pose, dtype=np.float64),
+            target_time=target_time,
+            duration=duration,
+        )
+        return self._submit_and_wait(request)  # type: ignore[return-value]
+
+    def close(self) -> None:
+        if self._thread is None:
+            return
+        self._stop_event.set()
+        self._thread.join()
+        self._thread = None
+        self.raise_if_failed()
+
+    def _submit_and_wait(
+        self,
+        request: _ThreadedTrajectoryRequest,
+    ) -> TrajectoryExecution | np.ndarray:
+        if self._thread is None:
+            raise RuntimeError("Arm follow thread has not been started")
+        self.raise_if_failed()
+        self._requests.put(request)
+        while not request.done.wait(timeout=0.1):
+            self.raise_if_failed()
+        if request.error is not None:
+            raise RuntimeError(f"Arm follow {request.kind} request failed") from request.error
+        self.raise_if_failed()
+        if request.result is None:
+            raise RuntimeError(f"Arm follow {request.kind} request returned no result")
+        return request.result
+
+    def _run(self) -> None:
+        next_tick = time.monotonic()
+        first_command = True
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    request = self._requests.get_nowait()
+                except queue.Empty:
+                    request = None
+
+                if request is not None:
+                    self._active_request = request
+                    try:
+                        if request.kind == "reset":
+                            request.result = self._executor.reset(request.pose)
+                        elif request.kind == "waypoint":
+                            request.result = self._executor.execute_waypoint(
+                                request.pose,
+                                target_time=request.target_time,
+                                duration=request.duration,
+                            )
+                        else:
+                            raise RuntimeError(f"Unknown arm follow request: {request.kind}")
+                    except BaseException as exc:
+                        request.error = exc
+                        raise
+                    finally:
+                        request.done.set()
+                        self._active_request = None
+                    next_tick = time.monotonic() + self._executor.control_period
+                    precise_wait(next_tick, time_func=time.monotonic)
+                    continue
+
+                hold_pose = self._executor._last_command_pose
+                if hold_pose is None:
+                    raise RuntimeError("Arm follow thread has no hold pose")
+                result = self._robot.follow_arm_to_pose(hold_pose.tolist(), verbose=False)
+                if result != 0:
+                    raise RuntimeError(f"rm_movep_follow failed with return code {result}")
+                if first_command:
+                    self._ready_event.set()
+                    first_command = False
+
+                next_tick += self._executor.control_period
+                now = time.monotonic()
+                if next_tick <= now:
+                    next_tick = now + self._executor.control_period
+                precise_wait(next_tick, time_func=time.monotonic)
+        except BaseException as exc:
+            self._worker_error = exc
+            if self._active_request is not None:
+                self._active_request.error = exc
+                self._active_request.done.set()
+            while True:
+                try:
+                    request = self._requests.get_nowait()
+                except queue.Empty:
+                    break
+                request.error = exc
+                request.done.set()
+            self._ready_event.set()

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -9,9 +11,12 @@ import scipy.spatial.transform as st
 from scripts_real.eval_real_pika_utils.geometry import pose10d_to_mat
 from scripts_real.eval_real_pika_utils.replay import (
     build_pika_relative_actions,
+    find_nearest_frame_for_timestamp,
     iter_replay_chunks,
+    iter_reverse_replay_chunks,
     load_pika_episode,
 )
+from scripts_real.replay_pika_sensor import main as replay_main
 
 
 def _write_episode(root: Path, poses: list[dict], grippers: list[float]) -> None:
@@ -67,6 +72,22 @@ class ReplayPikaSensorTest(unittest.TestCase):
         rot1 = st.Rotation.from_euler("xyz", [-0.3, 0.2, 0.1]).as_matrix()
         self.assertTrue(np.allclose(pose10d_to_mat(action[:9])[:3, :3], rot0.T @ rot1, atol=1e-5))
 
+    def test_build_reverse_relative_actions(self):
+        poses = [
+            {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            {"x": 0.1, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.1},
+            {"x": 0.2, "y": 0.1, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.2},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            _write_episode(tmp_path, poses, [0.09, 0.06, 0.03])
+            trajectory = load_pika_episode(tmp_path, 3)
+            actions = build_pika_relative_actions(trajectory, base_frame=2, target_frames=[1, 0])
+
+        expected = np.linalg.inv(trajectory.pose_mats[2]) @ trajectory.pose_mats[[1, 0]]
+        self.assertTrue(np.allclose(pose10d_to_mat(actions[:, :9]), expected, atol=1e-5))
+        self.assertTrue(np.allclose(actions[:, 9], [0.06, 0.09]))
+
     def test_iter_replay_chunks_rebases_at_each_boundary(self):
         chunks = list(iter_replay_chunks(start_frame=2, end_frame=12, chunk_size=4))
         self.assertEqual(
@@ -77,6 +98,61 @@ class ReplayPikaSensorTest(unittest.TestCase):
                 (10, [11]),
             ],
         )
+
+    def test_iter_reverse_replay_chunks_rebases_at_each_boundary(self):
+        chunks = list(iter_reverse_replay_chunks(start_frame=11, chunk_size=4))
+        self.assertEqual(
+            [(base, targets.tolist()) for base, targets in chunks],
+            [
+                (11, [10, 9, 8, 7]),
+                (7, [6, 5, 4, 3]),
+                (3, [2, 1, 0]),
+            ],
+        )
+
+    def test_find_nearest_frame_for_timestamp_prefers_earlier_on_tie(self):
+        poses = [
+            {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            {"x": 0.1, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            {"x": 0.2, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            _write_episode(tmp_path, poses, [0.09, 0.08, 0.07])
+            trajectory = load_pika_episode(tmp_path, 3)
+
+        self.assertEqual(find_nearest_frame_for_timestamp(trajectory, 100.02), 0)
+        self.assertEqual(find_nearest_frame_for_timestamp(trajectory, 100.031), 1)
+        with self.assertRaisesRegex(ValueError, "outside episode range"):
+            find_nearest_frame_for_timestamp(trajectory, 99.0)
+
+    def test_reverse_timestamp_cli_dry_run_reaches_episode_start(self):
+        poses = [
+            {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            {"x": 0.1, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.1},
+            {"x": 0.2, "y": 0.1, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.2},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            _write_episode(tmp_path, poses, [0.09, 0.06, 0.03])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                result = replay_main(
+                    [
+                        "--dataset",
+                        str(tmp_path),
+                        "--episode",
+                        "3",
+                        "--reverse-from-timestamp",
+                        "100.08",
+                        "--chunk-size",
+                        "2",
+                    ]
+                )
+
+        self.assertEqual(result, 0)
+        self.assertIn("reverse replay: frame 2", output.getvalue())
+        self.assertIn("target_frames=1..0", output.getvalue())
 
 
 if __name__ == "__main__":

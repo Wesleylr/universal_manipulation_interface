@@ -24,7 +24,7 @@ class _FakeRobot:
     def get_current_arm_pose(self, verbose=False):
         return self.pose.copy()
 
-    def stream_arm_to_pose(self, pose, verbose=False):
+    def follow_arm_to_pose(self, pose, verbose=False):
         self.commands.append(np.asarray(pose, dtype=np.float64))
         return 0
 

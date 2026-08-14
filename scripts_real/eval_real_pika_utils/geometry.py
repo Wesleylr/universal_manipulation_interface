@@ -11,17 +11,17 @@ if TYPE_CHECKING:
     from umi.real_world.pika_real_env import PikaRobot
 
 
-# RealMan -> Pika frame rotation after the gripper remount:
+# RealMan -> Pika frame rotation, calibrated to match pika_manip's current
+# PikaRealManInterpolationController mounting convention:
 #   Pika +x = RealMan TCP +z
-#   Pika +y = RealMan TCP -x
-#   Pika +z = RealMan TCP -y
-# Equivalently, RealMan +y = Pika -z.
+#   Pika +y = RealMan TCP -y
+#   Pika +z = RealMan TCP +x
 # Pika origin is offset 15 cm along RealMan TCP +z from the RealMan TCP origin.
 RM_TO_PIKA_ROT = np.array(
     [
         [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
         [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
     ],
     dtype=np.float32,
 )
