@@ -565,7 +565,7 @@ class PikaRobot:
             target_distance_m = self.gripper_distance_m
         target_distance_mm = self._gripper_m_to_mm(target_distance_m)
         offset_mm = self._gripper_offset_mm(target_distance_mm)
-        command_distance_mm = target_distance_mm - offset_mm
+        command_distance_mm = max(0.0, target_distance_mm - offset_mm)
         if not controller.set_gripper_distance(command_distance_mm):
             raise RuntimeError(
                 f"Failed to move gripper to {command_distance_mm:.1f} mm "

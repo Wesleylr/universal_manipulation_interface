@@ -16,7 +16,9 @@ if TYPE_CHECKING:
 #   Pika +x = RealMan TCP +z
 #   Pika +y = RealMan TCP -y
 #   Pika +z = RealMan TCP +x
-# Pika origin is offset 15 cm along RealMan TCP +z from the RealMan TCP origin.
+# Pivot calibration from episode25, using a fixed pivot at
+# [0, 0, 188] mm in the RealMan TCP frame, places the tracked Pika origin at
+# [6.40483, -17.96124, 171.87513] mm in that frame.
 RM_TO_PIKA_ROT = np.array(
     [
         [0.0, 0.0, 1.0],
@@ -26,7 +28,10 @@ RM_TO_PIKA_ROT = np.array(
     dtype=np.float32,
 )
 PIKA_TO_RM_ROT = RM_TO_PIKA_ROT.T
-PIKA_ORIGIN_IN_RM = np.array([0.0, 0.0, 0.15], dtype=np.float32)
+PIKA_ORIGIN_IN_RM = np.array(
+    [0.00640483, 0.055, 0.17187513],
+    dtype=np.float32,
+)
 
 
 def build_frame_transform(rotation: np.ndarray, target_origin_in_source: np.ndarray | None = None) -> np.ndarray:

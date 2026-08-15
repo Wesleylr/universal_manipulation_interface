@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import scipy.spatial.transform as st
@@ -16,7 +17,7 @@ from scripts_real.eval_real_pika_utils.replay import (
     iter_reverse_replay_chunks,
     load_pika_episode,
 )
-from scripts_real.replay_pika_sensor import main as replay_main
+from scripts_real.replay_pika_sensor import _ReplayKeyboardState, main as replay_main
 
 
 def _write_episode(root: Path, poses: list[dict], grippers: list[float]) -> None:
@@ -38,6 +39,24 @@ def _write_episode(root: Path, poses: list[dict], grippers: list[float]) -> None
 
 
 class ReplayPikaSensorTest(unittest.TestCase):
+    def test_q_requests_takeover_without_stopping_keyboard_control(self):
+        state = _ReplayKeyboardState()
+        state.on_press(SimpleNamespace(char="q"))
+        self.assertTrue(state.takeover_event.is_set())
+        self.assertFalse(state.stop_event.is_set())
+
+        state.on_press(SimpleNamespace(name="up"))
+        self.assertTrue(np.allclose(state.direction(), [0.0, 0.0, 1.0]))
+        state.on_release(SimpleNamespace(name="up"))
+        self.assertTrue(np.allclose(state.direction(), [0.0, 0.0, 0.0]))
+
+        state.on_press(SimpleNamespace(char="a"))
+        self.assertTrue(np.allclose(state.direction(), [1.0, 0.0, 0.0]))
+        state.on_release(SimpleNamespace(char="a"))
+
+        self.assertFalse(state.on_press(SimpleNamespace(name="esc")))
+        self.assertTrue(state.stop_event.is_set())
+
     def test_load_and_build_chunk_relative_actions(self):
         poses = [
             {"x": 1.0, "y": 2.0, "z": 3.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.2},

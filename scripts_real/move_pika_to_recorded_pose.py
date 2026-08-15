@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Move the RealMan arm to a TCP pose stored in a JSON record."""
+"""Move the RealMan arm to a fixed TCP pose."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 from pathlib import Path
@@ -21,43 +20,13 @@ from umi.real_world.pika_real_env import (  # noqa: E402
 )
 
 
-DEFAULT_POSE_FILE = REPO_ROOT / "current_arm_pose.json"
-
-
-def load_pose(path: Path) -> list[float]:
-    """Load and validate [x, y, z, rx, ry, rz] from a pose record."""
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"Pose file does not exist: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Pose file is not valid JSON: {path}: {exc}") from exc
-
-    pose_record = record.get("pose") if isinstance(record, dict) else None
-    if isinstance(pose_record, dict):
-        try:
-            pose = [pose_record[name] for name in ("x", "y", "z", "rx", "ry", "rz")]
-        except KeyError as exc:
-            raise ValueError(f"Pose file is missing component {exc.args[0]!r}") from exc
-    elif isinstance(pose_record, list):
-        pose = pose_record
-    else:
-        raise ValueError("Pose record must contain a 'pose' object or six-element list")
-
-    if len(pose) != 6:
-        raise ValueError(f"Pose must contain exactly 6 values, got {len(pose)}")
-    try:
-        pose = [float(value) for value in pose]
-    except (TypeError, ValueError) as exc:
-        raise ValueError("All pose components must be numeric") from exc
-    if not all(math.isfinite(value) for value in pose):
-        raise ValueError("All pose components must be finite")
-    return pose
+# Input: [279 mm, 3.5 mm, 194 mm, 3.14 rad, 0 rad, 0 rad].
+# RealMan's Cartesian API expects position in metres and rotation in radians.
+TARGET_TCP_POSE = [0.29, 0, 0.188, 3.14, 0.0, 0.0]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pose-file", type=Path, default=DEFAULT_POSE_FILE)
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -81,16 +50,12 @@ def main(argv=None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    try:
-        target_pose = load_pose(args.pose_file)
-    except ValueError as exc:
-        parser.error(str(exc))
+    target_pose = list(TARGET_TCP_POSE)
     if not 1 <= args.speed <= 100:
         parser.error("--speed must be in [1, 100]")
     if args.max_distance < 0:
         parser.error("--max-distance must be non-negative")
 
-    print(f"Pose file: {args.pose_file.resolve()}")
     print(f"Target TCP pose [x, y, z, rx, ry, rz]: {target_pose}")
     if not args.execute:
         print("Dry-run only. Re-run with --execute to move the arm.")

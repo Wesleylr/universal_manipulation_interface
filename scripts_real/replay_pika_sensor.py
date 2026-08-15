@@ -41,6 +41,13 @@ from scripts_real.eval_real_pika_utils.replay import (  # noqa: E402
     load_pika_episode,
 )
 from scripts_real.eval_real_pika_utils.trajectory import ThreadedPoseTrajectoryExecutor  # noqa: E402
+from scripts_real.teleop_pika_translation_keyboard import (  # noqa: E402
+    GripperControlWorker,
+    KeyboardState,
+    advance_translation_target,
+    infer_gripper_target_from_command,
+    key_name,
+)
 from umi.real_world.pika_real_env import (  # noqa: E402
     DEFAULT_ARM_IP,
     DEFAULT_ARM_PORT,
@@ -82,7 +89,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--execute", action="store_true", help="Connect hardware and execute. Default is dry-run.")
     parser.add_argument("--yes", action="store_true", help="Skip the typed confirmation in execute mode.")
-    parser.add_argument("--no-keyboard", action="store_true", help="Disable the global q-to-stop listener.")
+    parser.add_argument(
+        "--no-keyboard",
+        action="store_true",
+        help="Disable Q-to-pause and keyboard takeover.",
+    )
     parser.add_argument("--skip-initial-gripper", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("pika_sensor_replay_output"))
 
@@ -106,6 +117,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0005,
         help="Only resend the gripper after this much target change (m); use 0 to send every frame.",
     )
+    parser.add_argument("--teleop-speed", type=float, default=0.02, help="Takeover translation speed in m/s.")
+    parser.add_argument(
+        "--teleop-max-displacement",
+        type=float,
+        default=0.10,
+        help="Maximum takeover distance from the Q-pause pose in metres; 0 disables it.",
+    )
+    parser.add_argument(
+        "--teleop-gripper-speed",
+        type=float,
+        default=0.02,
+        help="Takeover gripper opening/closing speed in m/s.",
+    )
+    parser.add_argument("--teleop-gripper-hz", type=float, default=4.0)
     parser.add_argument("--print-every", type=int, default=1)
     return parser
 
@@ -123,6 +148,14 @@ def _validate_common_args(args, parser: argparse.ArgumentParser) -> None:
         parser.error("--arm-command-hz, --max-pos-speed and --max-rot-speed must be positive")
     if args.gripper_command_threshold < 0:
         parser.error("--gripper-command-threshold must be non-negative")
+    if not 0.0 < args.teleop_speed <= args.max_pos_speed:
+        parser.error("--teleop-speed must be positive and no greater than --max-pos-speed")
+    if args.teleop_max_displacement < 0:
+        parser.error("--teleop-max-displacement must be non-negative")
+    if args.teleop_gripper_speed <= 0 or args.teleop_gripper_hz <= 0:
+        parser.error("--teleop-gripper-speed and --teleop-gripper-hz must be positive")
+    if not 0.0 <= args.gripper_min < args.gripper_max:
+        parser.error("gripper limits must satisfy 0 <= --gripper-min < --gripper-max")
 
 
 def _resolve_replay_range(args, trajectory, parser: argparse.ArgumentParser) -> tuple[int, int, bool]:
@@ -163,12 +196,40 @@ def _pose_distance(robot: PikaRobot, pose_a: np.ndarray, pose_b: np.ndarray) -> 
     rot_distance = float(st.Rotation.from_matrix(mat_a[:3, :3].T @ mat_b[:3, :3]).magnitude())
     return pos_distance, rot_distance
 
+class _ReplayKeyboardState(KeyboardState):
+    """Use Q for replay takeover while retaining held-key/release tracking."""
 
+    _KEY_TO_PIKA_DIRECTION = {
+        "up": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        "down": np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        "left": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        "right": np.array([0.0, -1.0, 0.0], dtype=np.float32),
+        "a": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "d": np.array([-1.0, 0.0, 0.0], dtype=np.float32),
+    }
 
-def _q_requested(key_counter, key_code_cls) -> bool:
-    if key_counter is None:
-        return False
-    return any(event == key_code_cls(char="q") for event in key_counter.get_press_events())
+    def __init__(self) -> None:
+        super().__init__()
+        self.takeover_event = threading.Event()
+
+    def on_press(self, key: object) -> bool | None:
+        if key_name(key) == "q":
+            self.takeover_event.set()
+            return None
+        return super().on_press(key)
+
+    def direction(self) -> np.ndarray:
+        with self._lock:
+            pressed = self._pressed.copy()
+        direction = np.zeros(3, dtype=np.float32)
+        for key in pressed:
+            key_direction = self._KEY_TO_PIKA_DIRECTION.get(key)
+            if key_direction is not None:
+                direction += key_direction
+        norm = float(np.linalg.norm(direction))
+        if norm > 1.0:
+            direction /= norm
+        return direction
 
 
 @dataclass
@@ -219,6 +280,22 @@ class _AsyncGripperWorker:
     def raise_if_failed(self) -> None:
         if self._worker_error is not None:
             raise RuntimeError("Gripper worker failed") from self._worker_error
+
+    def cancel_pending(self) -> int:
+        """Discard replay commands not yet started before keyboard takeover."""
+        cancelled = 0
+        while True:
+            try:
+                request = self._requests.get_nowait()
+            except queue.Empty:
+                break
+            if request is None:
+                self._requests.put(None)
+                break
+            request.error = RuntimeError("Cancelled for keyboard takeover")
+            request.done.set()
+            cancelled += 1
+        return cancelled
 
     def close(self) -> None:
         if self._thread is None:
@@ -293,6 +370,76 @@ def _dry_run(trajectory, start_frame: int, end_frame: int, reverse: bool, args) 
             )
 
 
+def _run_keyboard_takeover(
+    robot: PikaRobot,
+    keyboard_state: _ReplayKeyboardState,
+    start_pose: np.ndarray,
+    pika_to_rm_transform: np.ndarray,
+    args,
+) -> None:
+    """Run translation-only arm control and 4 Hz gripper control after Q."""
+    start_pose = np.asarray(start_pose, dtype=np.float32)
+    target_pose = start_pose.copy()
+    fixed_orientation = start_pose[3:].copy()
+    current_gripper_command_m = robot.get_gripper_distance()
+    initial_gripper_target_m = infer_gripper_target_from_command(current_gripper_command_m)
+    gripper_controller = GripperControlWorker(
+        robot=robot,
+        keyboard_state=keyboard_state,
+        initial_target_m=initial_gripper_target_m,
+        speed_m_per_sec=args.teleop_gripper_speed,
+        command_hz=args.teleop_gripper_hz,
+        min_distance_m=args.gripper_min,
+        max_distance_m=args.gripper_max,
+    )
+
+    print("Replay paused; keyboard takeover is active (arm translation only).")
+    print("  Up / Down    : Pika +Z / -Z")
+    print("  Left / Right : Pika +Y / -Y")
+    print("  A / D        : Pika +X / -X")
+    print(f"  W / S        : gripper open / close ({args.teleop_gripper_hz:.1f} Hz)")
+    print("  Esc           : stop control and exit")
+    print(f"Takeover start RM pose: {format_float_list(start_pose)}")
+    print(
+        f"Gripper SDK reading={current_gripper_command_m * 1000.0:.1f} mm, "
+        f"logical target={initial_gripper_target_m * 1000.0:.1f} mm"
+    )
+
+    command_period = 1.0 / float(args.arm_command_hz)
+    next_tick = time.monotonic()
+    limit_was_reported = False
+    gripper_controller.start()
+    try:
+        while not keyboard_state.stop_event.is_set():
+            target_pose, clipped = advance_translation_target(
+                robot=robot,
+                target_pose=target_pose,
+                initial_pose=start_pose,
+                fixed_orientation=fixed_orientation,
+                pika_direction=keyboard_state.direction(),
+                distance_m=args.teleop_speed * command_period,
+                pika_to_rm_transform=pika_to_rm_transform,
+                max_displacement_m=args.teleop_max_displacement,
+            )
+            result = robot.follow_arm_to_pose(target_pose.astype(float).tolist(), verbose=False)
+            if result != 0:
+                raise RuntimeError(f"rm_movep_follow failed during keyboard takeover, return code {result}")
+            if clipped and not limit_was_reported:
+                print("Takeover displacement limit reached; motion is being clipped.")
+            limit_was_reported = clipped
+            gripper_controller.raise_if_failed()
+
+            next_tick += command_period
+            now = time.monotonic()
+            if next_tick <= now:
+                next_tick = now + command_period
+            keyboard_state.stop_event.wait(max(0.0, next_tick - now))
+        gripper_controller.raise_if_failed()
+    finally:
+        keyboard_state.stop_event.set()
+        gripper_controller.join()
+
+
 def _execute_replay(
     trajectory,
     start_frame: int,
@@ -318,10 +465,11 @@ def _execute_replay(
         pika_sdk_root=args.pika_sdk_root,
     )
 
-    key_counter = None
-    key_code_cls = None
+    keyboard_listener = None
+    keyboard_state = None
     trajectory_executor = None
     gripper_worker = None
+    takeover_requested = False
     try:
         robot.start(
             connect_arm=True,
@@ -350,12 +498,15 @@ def _execute_replay(
             last_gripper_command = None
 
         if not args.no_keyboard:
-            from umi.real_world.keystroke_counter import KeyCode, KeystrokeCounter
+            from pynput import keyboard
 
-            key_counter = KeystrokeCounter()
-            key_counter.start()
-            key_code_cls = KeyCode
-            print("Press q to stop submitting new replay commands.")
+            keyboard_state = _ReplayKeyboardState()
+            keyboard_listener = keyboard.Listener(
+                on_press=keyboard_state.on_press,
+                on_release=keyboard_state.on_release,
+            )
+            keyboard_listener.start()
+            print("Press Q to pause replay and enter keyboard takeover; press Esc to stop.")
 
         dt = 1.0 / control_hz
         command_anchor = initial_rm_pose.copy()
@@ -363,8 +514,12 @@ def _execute_replay(
             for chunk_idx, (base_frame, target_frames) in enumerate(
                 _iter_selected_chunks(start_frame, end_frame, args.chunk_size, reverse)
             ):
-                if _q_requested(key_counter, key_code_cls):
-                    print("q pressed; stopping before the next chunk.")
+                if keyboard_state is not None and keyboard_state.takeover_event.is_set():
+                    takeover_requested = True
+                    print("Q pressed; pausing before the next chunk.")
+                    break
+                if keyboard_state is not None and keyboard_state.stop_event.is_set():
+                    print("Esc pressed; stopping before the next chunk.")
                     break
 
                 base_rm_pose = command_anchor.copy()
@@ -414,8 +569,13 @@ def _execute_replay(
                 stopped = False
                 for local_idx, item in enumerate(converted):
                     frame_idx, action, target_pose, gripper_distance, debug, pos_step, rot_step = item
-                    if _q_requested(key_counter, key_code_cls):
-                        print("q pressed; stopping before the next action.")
+                    if keyboard_state is not None and keyboard_state.takeover_event.is_set():
+                        takeover_requested = True
+                        print("Q pressed; pausing before the next action.")
+                        stopped = True
+                        break
+                    if keyboard_state is not None and keyboard_state.stop_event.is_set():
+                        print("Esc pressed; stopping before the next action.")
                         stopped = True
                         break
                     send_gripper = (
@@ -468,14 +628,38 @@ def _execute_replay(
                 if stopped:
                     break
         print(f"Replay log: {log_path}")
+        if takeover_requested:
+            cancelled_gripper = gripper_worker.cancel_pending()
+            if cancelled_gripper:
+                print(f"Cancelled {cancelled_gripper} queued replay gripper command(s).")
+            gripper_worker.close()
+            gripper_worker = None
+
+            trajectory_executor.close()
+            trajectory_executor = None
+            _run_keyboard_takeover(
+                robot=robot,
+                keyboard_state=keyboard_state,
+                start_pose=command_anchor,
+                pika_to_rm_transform=pika_to_rm_transform,
+                args=args,
+            )
     finally:
         cleanup_errors = []
-        if key_counter is not None:
-            key_counter.stop()
+        if keyboard_state is not None:
+            keyboard_state.stop_event.set()
+        if keyboard_listener is not None:
+            keyboard_listener.stop()
+            keyboard_listener.join(timeout=1.0)
 
         if trajectory_executor is not None:
             try:
                 trajectory_executor.close()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+        if gripper_worker is not None:
+            try:
+                gripper_worker.close()
             except BaseException as exc:
                 cleanup_errors.append(exc)
         robot.close()

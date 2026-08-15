@@ -22,12 +22,13 @@ def test_pika_realman_calibration_matches_pika_manip():
             dtype=np.float32,
         ),
     )
-    np.testing.assert_allclose(PIKA_ORIGIN_IN_RM, [0.0, 0.0, 0.15])
+    expected_origin = [0.00640483, -0.01796124, 0.17187513]
+    np.testing.assert_allclose(PIKA_ORIGIN_IN_RM, expected_origin)
 
     rm_to_pika = build_rm_to_pika_transform()
     pika_to_rm = build_pika_to_rm_transform()
     np.testing.assert_allclose(rm_to_pika @ pika_to_rm, np.eye(4), atol=1e-7)
-    np.testing.assert_allclose(pika_to_rm[:3, 3], [0.0, 0.0, 0.15])
+    np.testing.assert_allclose(pika_to_rm[:3, 3], expected_origin)
 
 
 def test_pika_translation_axes_map_to_calibrated_realman_tool_axes():
@@ -58,4 +59,6 @@ def test_pika_rotation_includes_tcp_offset_lever_arm():
         st.Rotation.from_euler("x", 90, degrees=True).as_matrix(),
         atol=1e-7,
     )
-    np.testing.assert_allclose(rm_delta[:3, 3], [0.0, 0.15, 0.15], atol=1e-7)
+    np.testing.assert_allclose(
+        rm_delta[:3, 3], [0.0, 0.15391389, 0.18983637], atol=1e-7
+    )
